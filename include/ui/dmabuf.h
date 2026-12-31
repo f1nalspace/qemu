@@ -22,6 +22,18 @@ QemuDmaBuf *qemu_dmabuf_new(uint32_t width, uint32_t height,
                             const int32_t *dmabuf_fd, uint32_t num_planes,
                             bool allow_fences, bool y0_top);
 void qemu_dmabuf_free(QemuDmaBuf *dmabuf);
+/*
+ * fvm3dx: an image in the host's memory instead of a dmabuf, for a window whose GPU cannot read the device's: rows of 32-bit pixels, red first.
+ * The dmabuf owns them (g_free()); egl_dmabuf_import_texture() uploads them on every call.
+ */
+void qemu_dmabuf_set_pixels(QemuDmaBuf *dmabuf, void *pixels);
+void *qemu_dmabuf_get_pixels(QemuDmaBuf *dmabuf);
+/* fvm3dx: the texture bound to the dmabuf itself when the window's GPU reads it as an external texture only; the dmabuf's texture is then a copy. */
+void qemu_dmabuf_set_external_texture(QemuDmaBuf *dmabuf, uint32_t texture);
+uint32_t qemu_dmabuf_get_external_texture(QemuDmaBuf *dmabuf);
+/* fvm3dx: the window's GPU could not read the dmabuf. */
+void qemu_dmabuf_set_import_failed(QemuDmaBuf *dmabuf, bool import_failed);
+bool qemu_dmabuf_get_import_failed(QemuDmaBuf *dmabuf);
 
 G_DEFINE_AUTOPTR_CLEANUP_FUNC(QemuDmaBuf, qemu_dmabuf_free);
 

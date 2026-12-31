@@ -29,6 +29,10 @@ struct QemuDmaBuf {
     int       fence_fd;
     bool      allow_fences;
     bool      draw_submitted;
+    /* fvm3dx: see the setters in ui/dmabuf.h. */
+    void      *pixels;
+    uint32_t  external_texture;
+    bool      import_failed;
 };
 
 QemuDmaBuf *qemu_dmabuf_new(uint32_t width, uint32_t height,
@@ -69,7 +73,45 @@ void qemu_dmabuf_free(QemuDmaBuf *dmabuf)
         return;
     }
 
+    g_free(dmabuf->pixels);
     g_free(dmabuf);
+}
+
+void qemu_dmabuf_set_pixels(QemuDmaBuf *dmabuf, void *pixels)
+{
+    assert(dmabuf != NULL);
+    g_free(dmabuf->pixels);
+    dmabuf->pixels = pixels;
+}
+
+void *qemu_dmabuf_get_pixels(QemuDmaBuf *dmabuf)
+{
+    assert(dmabuf != NULL);
+    return dmabuf->pixels;
+}
+
+void qemu_dmabuf_set_external_texture(QemuDmaBuf *dmabuf, uint32_t texture)
+{
+    assert(dmabuf != NULL);
+    dmabuf->external_texture = texture;
+}
+
+uint32_t qemu_dmabuf_get_external_texture(QemuDmaBuf *dmabuf)
+{
+    assert(dmabuf != NULL);
+    return dmabuf->external_texture;
+}
+
+void qemu_dmabuf_set_import_failed(QemuDmaBuf *dmabuf, bool import_failed)
+{
+    assert(dmabuf != NULL);
+    dmabuf->import_failed = import_failed;
+}
+
+bool qemu_dmabuf_get_import_failed(QemuDmaBuf *dmabuf)
+{
+    assert(dmabuf != NULL);
+    return dmabuf->import_failed;
 }
 
 const int *qemu_dmabuf_get_fds(QemuDmaBuf *dmabuf, int *nfds)

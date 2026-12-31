@@ -323,6 +323,184 @@ bool egl_dmabuf_export_texture(uint32_t tex_id, int *fd, EGLint *offset,
     return true;
 }
 
+/*
+ * fvm3dx: a dmabuf of another GPU. NVIDIA's driver reads a linear image only as an external texture, which no framebuffer takes, so every call of
+ * egl_dmabuf_import_texture() copies it into an ordinary texture of the window's GPU, and the display goes on with that one.
+ */
+#define EGL_DMABUF_COPY_VERTICES 3
+
+static const char *egl_dmabuf_copy_vertex_source =
+    "#version 300 es\n"
+    "out highp vec2 coordinate;\n"
+    "void main(void) {\n"
+    "    coordinate = vec2((gl_VertexID << 1) & 2, gl_VertexID & 2);\n"
+    "    gl_Position = vec4(coordinate * 2.0 - 1.0, 0.0, 1.0);\n"
+    "}\n";
+
+static const char *egl_dmabuf_copy_fragment_source =
+    "#version 300 es\n"
+    "#extension GL_OES_EGL_image_external_essl3 : require\n"
+    "uniform highp samplerExternalOES image;\n"
+    "in highp vec2 coordinate;\n"
+    "out mediump vec4 color;\n"
+    "void main(void) {\n"
+    "    color = texture(image, coordinate);\n"
+    "}\n";
+
+/* The program and the vertex array belong to the context they were made in. */
+static EGLContext egl_dmabuf_copy_context = EGL_NO_CONTEXT;
+static GLuint egl_dmabuf_copy_program;
+static GLuint egl_dmabuf_copy_vertex_array;
+
+static GLuint egl_dmabuf_copy_shader(GLenum type, const char *source)
+{
+    const GLsizei source_count = 1;
+    GLuint shader = glCreateShader(type);
+    glShaderSource(shader, source_count, &source, NULL);
+    glCompileShader(shader);
+    return shader;
+}
+
+/* False if the driver does not know external textures. */
+static bool egl_dmabuf_prepare_copy(void)
+{
+    EGLContext context = eglGetCurrentContext();
+    if (context == egl_dmabuf_copy_context) {
+        return egl_dmabuf_copy_program != 0;
+    }
+    egl_dmabuf_copy_context = context;
+    GLuint vertex_shader = egl_dmabuf_copy_shader(GL_VERTEX_SHADER, egl_dmabuf_copy_vertex_source);
+    GLuint fragment_shader = egl_dmabuf_copy_shader(GL_FRAGMENT_SHADER, egl_dmabuf_copy_fragment_source);
+    egl_dmabuf_copy_program = glCreateProgram();
+    glAttachShader(egl_dmabuf_copy_program, vertex_shader);
+    glAttachShader(egl_dmabuf_copy_program, fragment_shader);
+    glLinkProgram(egl_dmabuf_copy_program);
+    glDeleteShader(vertex_shader);
+    glDeleteShader(fragment_shader);
+    GLint linked = GL_FALSE;
+    glGetProgramiv(egl_dmabuf_copy_program, GL_LINK_STATUS, &linked);
+    if (!linked) {
+        glDeleteProgram(egl_dmabuf_copy_program);
+        egl_dmabuf_copy_program = 0;
+        return false;
+    }
+    glGenVertexArrays(1, &egl_dmabuf_copy_vertex_array);
+    return true;
+}
+
+/* The ordinary texture the display shows, for an image that has to be copied. */
+static uint32_t egl_dmabuf_create_copy_texture(QemuDmaBuf *dmabuf)
+{
+    const GLint base_level = 0;
+    const GLint no_border = 0;
+    uint32_t width = qemu_dmabuf_get_backing_width(dmabuf);
+    uint32_t height = qemu_dmabuf_get_backing_height(dmabuf);
+    GLuint texture = 0;
+    glGenTextures(1, &texture);
+    glBindTexture(GL_TEXTURE_2D, texture);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexImage2D(GL_TEXTURE_2D, base_level, GL_RGBA8, width, height, no_border, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+    qemu_dmabuf_set_texture(dmabuf, texture);
+    return texture;
+}
+
+static void egl_dmabuf_upload_pixels(QemuDmaBuf *dmabuf, const void *pixels)
+{
+    const GLint base_level = 0;
+    const GLint origin = 0;
+    const GLint tight_rows = 0;
+    uint32_t width = qemu_dmabuf_get_backing_width(dmabuf);
+    uint32_t height = qemu_dmabuf_get_backing_height(dmabuf);
+    uint32_t texture = qemu_dmabuf_get_texture(dmabuf);
+    if (texture == 0) {
+        texture = egl_dmabuf_create_copy_texture(dmabuf);
+    }
+    glBindTexture(GL_TEXTURE_2D, texture);
+    glPixelStorei(GL_UNPACK_ROW_LENGTH, tight_rows);
+    glTexSubImage2D(GL_TEXTURE_2D, base_level, origin, origin, width, height, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+}
+
+static bool egl_dmabuf_copy_external_texture(QemuDmaBuf *dmabuf)
+{
+    const GLint base_level = 0;
+    const GLint origin = 0;
+    bool prepared = egl_dmabuf_prepare_copy();
+    if (!prepared) {
+        return false;
+    }
+    uint32_t external_texture = qemu_dmabuf_get_external_texture(dmabuf);
+    uint32_t texture = qemu_dmabuf_get_texture(dmabuf);
+    uint32_t width = qemu_dmabuf_get_backing_width(dmabuf);
+    uint32_t height = qemu_dmabuf_get_backing_height(dmabuf);
+    GLuint framebuffer = 0;
+    glGenFramebuffers(1, &framebuffer);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, framebuffer);
+    glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, texture, base_level);
+    GLenum status = glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER);
+    bool complete = status == GL_FRAMEBUFFER_COMPLETE;
+    if (complete) {
+        glDisable(GL_BLEND);
+        glDisable(GL_SCISSOR_TEST);
+        glViewport(origin, origin, width, height);
+        glActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_EXTERNAL_OES, external_texture);
+        glUseProgram(egl_dmabuf_copy_program);
+        glBindVertexArray(egl_dmabuf_copy_vertex_array);
+        glDrawArrays(GL_TRIANGLES, 0, EGL_DMABUF_COPY_VERTICES);
+        glBindVertexArray(0);
+        glUseProgram(0);
+        glBindTexture(GL_TEXTURE_EXTERNAL_OES, 0);
+    }
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
+    glDeleteFramebuffers(1, &framebuffer);
+    return complete;
+}
+
+/* Whether this display reads images of the dmabuf's format and modifier as external textures only. */
+static bool egl_dmabuf_is_external_only(QemuDmaBuf *dmabuf)
+{
+    uint64_t modifier = qemu_dmabuf_get_modifier(dmabuf);
+    if (modifier == DRM_FORMAT_MOD_INVALID || !epoxy_has_egl_extension(qemu_egl_display, "EGL_EXT_image_dma_buf_import_modifiers")) {
+        return false;
+    }
+    EGLint fourcc = qemu_dmabuf_get_fourcc(dmabuf);
+    EGLint modifier_count = 0;
+    EGLBoolean counted = eglQueryDmaBufModifiersEXT(qemu_egl_display, fourcc, 0, NULL, NULL, &modifier_count);
+    if (!counted || modifier_count <= 0) {
+        return false;
+    }
+    g_autofree EGLuint64KHR *modifiers = g_new0(EGLuint64KHR, modifier_count);
+    g_autofree EGLBoolean *external_only = g_new0(EGLBoolean, modifier_count);
+    eglQueryDmaBufModifiersEXT(qemu_egl_display, fourcc, modifier_count, modifiers, external_only, &modifier_count);
+    for (EGLint index = 0; index < modifier_count; index++) {
+        if (modifiers[index] == modifier) {
+            return external_only[index];
+        }
+    }
+    return false;
+}
+
+static void egl_dmabuf_bind_external(QemuDmaBuf *dmabuf, EGLImageKHR image)
+{
+    GLuint external_texture = 0;
+    glGenTextures(1, &external_texture);
+    qemu_dmabuf_set_external_texture(dmabuf, external_texture);
+    glGetError();
+    glBindTexture(GL_TEXTURE_EXTERNAL_OES, external_texture);
+    glTexParameteri(GL_TEXTURE_EXTERNAL_OES, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_EXTERNAL_OES, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glEGLImageTargetTexture2DOES(GL_TEXTURE_EXTERNAL_OES, (GLeglImageOES)image);
+    glBindTexture(GL_TEXTURE_EXTERNAL_OES, 0);
+    egl_dmabuf_create_copy_texture(dmabuf);
+    bool copied = egl_dmabuf_copy_external_texture(dmabuf);
+    GLenum error = glGetError();
+    if (!copied || error != GL_NO_ERROR) {
+        egl_dmabuf_release_texture(dmabuf);
+        qemu_dmabuf_set_import_failed(dmabuf, true);
+    }
+}
+
 void egl_dmabuf_import_texture(QemuDmaBuf *dmabuf)
 {
     EGLImageKHR image = EGL_NO_IMAGE_KHR;
@@ -367,6 +545,17 @@ void egl_dmabuf_import_texture(QemuDmaBuf *dmabuf)
         EGL_DMA_BUF_PLANE3_MODIFIER_HI_EXT,
     };
 
+    /* fvm3dx: an image in memory, and one read as an external texture, are copied anew for every frame. */
+    void *pixels = qemu_dmabuf_get_pixels(dmabuf);
+    if (pixels != NULL) {
+        egl_dmabuf_upload_pixels(dmabuf, pixels);
+        return;
+    }
+    uint32_t external_texture = qemu_dmabuf_get_external_texture(dmabuf);
+    if (external_texture != 0) {
+        egl_dmabuf_copy_external_texture(dmabuf);
+        return;
+    }
     if (texture != 0) {
         return;
     }
@@ -406,6 +595,14 @@ void egl_dmabuf_import_texture(QemuDmaBuf *dmabuf)
                               NULL, attrs);
     if (image == EGL_NO_IMAGE_KHR) {
         error_report("eglCreateImageKHR failed");
+        qemu_dmabuf_set_import_failed(dmabuf, true);
+        return;
+    }
+
+    bool external_only = egl_dmabuf_is_external_only(dmabuf);
+    if (external_only) {
+        egl_dmabuf_bind_external(dmabuf, image);
+        eglDestroyImageKHR(qemu_egl_display, image);
         return;
     }
 
@@ -423,6 +620,11 @@ void egl_dmabuf_release_texture(QemuDmaBuf *dmabuf)
 {
     uint32_t texture;
 
+    uint32_t external_texture = qemu_dmabuf_get_external_texture(dmabuf);
+    if (external_texture != 0) {
+        glDeleteTextures(1, &external_texture);
+        qemu_dmabuf_set_external_texture(dmabuf, 0);
+    }
     texture = qemu_dmabuf_get_texture(dmabuf);
     if (texture == 0) {
         return;
