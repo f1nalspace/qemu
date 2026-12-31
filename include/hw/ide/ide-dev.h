@@ -101,7 +101,7 @@ struct IDEState {
     int packet_transfer_size;
     int elementary_transfer_size;
     int32_t io_buffer_index;
-    int lba;
+    int64_t lba;
     int cd_sector_size;
     /* fvm3dx: a CD image with a sheet -- its track list and the state of its reads; NULL for an ISO (hw/ide/atapi-cdimage.c) */
     struct IdeCdImage *cd_image;
