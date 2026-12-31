@@ -278,6 +278,71 @@ int qemu_console_set_ui_info(QemuConsole *con, QemuUIInfo *info, bool delay);
 
 void qemu_console_update(QemuConsole *con, int x, int y, int w, int h);
 void qemu_console_update_full(QemuConsole *con);
+/*
+ * fvm3dx: an update for the displays alone, never for a device holding the console -- what a display calls after it has read a GL scanout back
+ * into its surface (egl-headless), so the others sharing that surface (VNC) show it.
+ */
+void qemu_console_update_displays(QemuConsole *con, int x, int y, int w, int h);
+
+/*
+ * fvm3dx: a device takes over the output of a graphic console that belongs to another device, such as the VGA. While it holds the console,
+ * the console's 2D updates and its gl_block go to the device instead of the displays and the hardware; the device shows the console through
+ * the GL scanout calls. The device that owns the console keeps seeing its surface and its size (qemu_console_surface(), qemu_console_get_width())
+ * as if no scanout were shown. The displays get a surface of their own meanwhile, of the size of the owner's, so their windows keep following
+ * the guest's mode: a display that reads the scanout back into its surface (egl-headless) must not write into the owner's, which can be guest
+ * memory -- the standard VGA shares its video memory as the surface in its 16 and 32 bit modes.
+ */
+typedef struct QemuConsoleTakeoverOps {
+    void (*gfx_update)(void *opaque, DisplaySurface *surface, int x, int y, int w, int h);
+    void (*gl_block)(void *opaque, bool block);
+    /*
+     * fvm3dx: what the holder draws over the picture in a GL display's window (qemu_console_draw_overlay()), in the window's pixels with the
+     * origin top left, and where in the window the picture lies (picture_x, picture_y, picture_width, picture_height); NULL draws nothing.
+     */
+    void (*draw_overlay)(void *opaque, int window_width, int window_height, int picture_x, int picture_y, int picture_width, int picture_height);
+} QemuConsoleTakeoverOps;
+
+/* ops NULL gives the console back; the caller then asks for a full update, so the displays fetch the whole surface again. */
+void qemu_console_set_takeover(QemuConsole *con, const QemuConsoleTakeoverOps *ops, void *opaque);
+
+/*
+ * fvm3dx: a GL display calls this after it drew the console's scanout into its window and before it shows the window, with the window's GL
+ * context current and its default framebuffer bound for drawing. The console's holder may draw over the picture -- the fvm3dx Performance
+ * Monitor does -- and leaves no program, vertex array, texture or blending of its own bound or on. Without a holder it does nothing.
+ */
+void qemu_console_draw_overlay(QemuConsole *con, int window_width, int window_height, int picture_x, int picture_y, int picture_width, int picture_height);
+
+/*
+ * fvm3dx: how a display fits the console's picture into a window of another shape, such as a 4:3 guest mode on a 16:9 screen in full screen.
+ * UNSET leaves it to the display (SDL with OpenGL keeps the aspect ratio of a surface and stretches a scanout); ASPECT keeps the aspect ratio
+ * with black bars, STRETCH fills the window. A display that follows it maps absolute pointer positions through the same rectangle.
+ */
+typedef enum QemuConsoleScaling {
+    QEMU_CONSOLE_SCALING_UNSET,
+    QEMU_CONSOLE_SCALING_ASPECT,
+    QEMU_CONSOLE_SCALING_STRETCH,
+} QemuConsoleScaling;
+
+void qemu_console_set_scaling(QemuConsole *con, QemuConsoleScaling scaling);
+QemuConsoleScaling qemu_console_get_scaling(QemuConsole *con);
+
+/*
+ * fvm3dx: a part of a scanout that a display following ASPECT fills its window with, keeping the part's aspect ratio; the rest of the picture
+ * lies outside the window, and absolute pointer positions go through the same mapping. In the scanout's pixels, origin top left; a width or
+ * height of 0 shows the whole picture again. Giving the console back clears it.
+ */
+void qemu_console_set_zoom(QemuConsole *con, int x, int y, int width, int height);
+bool qemu_console_get_zoom(QemuConsole *con, int *x, int *y, int *width, int *height);
+
+/*
+ * fvm3dx: a device's own hotkeys. A GL display hands the device Ctrl+Alt (the grab modifier) and a key QEMU itself does not use -- T, which
+ * switches fvm3dx's frame capture -- on the main loop; the handler returns true when it took the key, which then does not reach the guest. It
+ * works whether or not the device holds a console. One device at a time; a NULL handler lets go.
+ */
+typedef bool (*QemuDeviceHotkeyHandler)(void *opaque, char key);
+void qemu_console_set_device_hotkey(QemuDeviceHotkeyHandler handler, void *opaque);
+bool qemu_console_device_hotkey(char key);
+
 void qemu_console_set_surface(QemuConsole *con,
                               DisplaySurface *surface);
 void qemu_console_text_set_cursor(QemuConsole *con, int x, int y);
@@ -374,6 +439,11 @@ void qemu_console_set_window_id(QemuConsole *con, int window_id);
 
 void qemu_console_resize(QemuConsole *con, int width, int height);
 DisplaySurface *qemu_console_surface(QemuConsole *con);
+/*
+ * fvm3dx: what the console shows, for a screendump: on a held console the displays' own surface once a display has read the scanout back into it
+ * (egl-headless), otherwise qemu_console_surface().
+ */
+DisplaySurface *qemu_console_shown_surface(QemuConsole *con);
 void coroutine_fn qemu_console_co_wait_update(QemuConsole *con);
 
 /* console-gl.c */

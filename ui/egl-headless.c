@@ -164,7 +164,8 @@ static void egl_scanout_flush(DisplayChangeListener *dcl,
     }
 
     egl_fb_read(edpy->ds, &edpy->blit_fb);
-    qemu_console_update(edpy->dcl.con, x, y, w, h);
+    /* fvm3dx: for the displays sharing the surface (VNC); a device holding the console must not take the picture read back for a change of its own. */
+    qemu_console_update_displays(edpy->dcl.con, x, y, w, h);
 }
 
 static const DisplayChangeListenerOps egl_ops = {

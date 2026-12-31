@@ -220,17 +220,33 @@ static void edid_desc_text(uint8_t *desc, uint8_t type,
     desc[5 + len] = '\n';
 }
 
-static void edid_desc_ranges(uint8_t *desc)
+/*
+ * fvm3dx: the maxima of the range limits below, and what one byte of them holds. A higher refresh rate (vrefresh_max, the host's screen)
+ * lifts the vertical one up to it and the horizontal one as far as a byte goes: 2560x1440 at 144 Hz needs about 216 kHz.
+ */
+#define EDID_RANGE_VERTICAL_MAX_HZ    125
+#define EDID_RANGE_HORIZONTAL_MAX_KHZ 160
+#define EDID_RANGE_BYTE_MAX           255
+
+static void edid_desc_ranges(uint8_t *desc, uint32_t vrefresh_max)
 {
+    uint32_t vertical_max = EDID_RANGE_VERTICAL_MAX_HZ;
+    uint32_t horizontal_max = EDID_RANGE_HORIZONTAL_MAX_KHZ;
+
+    if (vrefresh_max > EDID_RANGE_VERTICAL_MAX_HZ) {
+        vertical_max = MIN(vrefresh_max, EDID_RANGE_BYTE_MAX);
+        horizontal_max = EDID_RANGE_BYTE_MAX;
+    }
+
     edid_desc_type(desc, 0xfd);
 
-    /* vertical (50 -> 125 Hz) */
+    /* vertical (50 -> 125 Hz, or up to vrefresh_max) */
     desc[5] =  50;
-    desc[6] = 125;
+    desc[6] = vertical_max;
 
-    /* horizontal (30 -> 160 kHz) */
+    /* horizontal (30 -> 160 kHz, or 255 with vrefresh_max above 125 Hz) */
     desc[7] =  30;
-    desc[8] = 160;
+    desc[8] = horizontal_max;
 
     /* max dot clock (2550 MHz) */
     desc[9] = 2550 / 10;
@@ -513,7 +529,7 @@ void qemu_edid_generate(uint8_t *edid, size_t size,
      * so dta descriptor offsets don't move any more.
      */
 
-    edid_desc_ranges(desc);
+    edid_desc_ranges(desc, info->vrefresh_max);
     desc = edid_desc_next(edid, dta, desc);
 
     if (desc && info->name) {

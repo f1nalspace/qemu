@@ -192,6 +192,10 @@ void qemu_console_hw_gl_block(QemuConsole *con, bool block)
         con->gl_block--;
     }
     assert(con->gl_block >= 0);
+    bool block_changed = (block && con->gl_block == 1) || (!block && con->gl_block == 0);
+    if (block_changed && con->takeover_ops != NULL && con->takeover_ops->gl_block != NULL) {
+        con->takeover_ops->gl_block(con->takeover_opaque, block);
+    }
     if (!con->hw_ops->gl_block) {
         return;
     }
@@ -270,6 +274,70 @@ static void dpy_gfx_update_texture(QemuConsole *con, DisplaySurface *surface,
     }
 }
 
+/* fvm3dx: the surface the console's displays get -- their own while the console is held, see qemu_console_set_takeover(). */
+static DisplaySurface *qemu_console_listener_surface(QemuConsole *con)
+{
+    bool held = con->takeover_ops != NULL && con->held_surface != NULL;
+    DisplaySurface *surface = held ? con->held_surface : con->surface;
+    return surface;
+}
+
+/* fvm3dx: hands the console's displays another surface. */
+static void qemu_console_switch_listeners(QemuConsole *con, DisplaySurface *surface, bool update)
+{
+    DisplayState *s = con->ds;
+    DisplayChangeListener *dcl;
+
+    QLIST_FOREACH(dcl, &s->listeners, next) {
+        if (con != dcl->con) {
+            continue;
+        }
+        displaychangelistener_gfx_switch(dcl, surface, update);
+    }
+}
+
+/*
+ * fvm3dx: the displays' own surface of a held console, made anew when the owner's surface has another size. It starts as a copy of the owner's,
+ * so a screendump before the first readback shows the desktop.
+ */
+static void qemu_console_hold_surface(QemuConsole *con)
+{
+    DisplaySurface *old_held = con->held_surface;
+    int width = surface_width(con->surface);
+    int height = surface_height(con->surface);
+    bool fits = old_held != NULL && surface_width(old_held) == width && surface_height(old_held) == height;
+    if (fits) {
+        return;
+    }
+    DisplaySurface *held = qemu_create_displaysurface(width, height);
+    const int origin = 0;
+    pixman_image_composite(PIXMAN_OP_SRC, con->surface->image, NULL, held->image, origin, origin, origin, origin, origin, origin, width, height);
+    con->held_surface = held;
+    con->held_surface_live = false;
+    dpy_gfx_create_texture(con, held);
+    qemu_console_switch_listeners(con, held, false);
+    if (old_held != NULL) {
+        dpy_gfx_destroy_texture(con, old_held);
+        qemu_free_displaysurface(old_held);
+    }
+}
+
+/* fvm3dx: the console is given back, its displays get the owner's surface again. */
+static void qemu_console_release_held_surface(QemuConsole *con)
+{
+    DisplaySurface *old_held = con->held_surface;
+    if (old_held == NULL) {
+        return;
+    }
+    con->held_surface = NULL;
+    con->held_surface_live = false;
+    if (con->surface != NULL) {
+        qemu_console_switch_listeners(con, con->surface, false);
+    }
+    dpy_gfx_destroy_texture(con, old_held);
+    qemu_free_displaysurface(old_held);
+}
+
 static void displaychangelistener_display_console(DisplayChangeListener *dcl,
                                                   Error **errp)
 {
@@ -289,8 +357,9 @@ static void displaychangelistener_display_console(DisplayChangeListener *dcl,
         return;
     }
 
-    dpy_gfx_create_texture(con, con->surface);
-    displaychangelistener_gfx_switch(dcl, con->surface,
+    DisplaySurface *listener_surface = qemu_console_listener_surface(con);
+    dpy_gfx_create_texture(con, listener_surface);
+    displaychangelistener_gfx_switch(dcl, listener_surface,
                                      con->scanout.kind == SCANOUT_SURFACE);
 
     if (con->scanout.kind == SCANOUT_DMABUF &&
@@ -741,7 +810,40 @@ void qemu_console_update(QemuConsole *con, int x, int y, int w, int h)
     w = MIN(w, width - x);
     h = MIN(h, height - y);
 
+    if (con->takeover_ops != NULL) {
+        con->takeover_ops->gfx_update(con->takeover_opaque, con->surface, x, y, w, h);
+        return;
+    }
     dpy_gfx_update_texture(con, con->surface, x, y, w, h);
+    QLIST_FOREACH(dcl, &s->listeners, next) {
+        if (con != dcl->con) {
+            continue;
+        }
+        if (dcl->ops->dpy_gfx_update) {
+            dcl->ops->dpy_gfx_update(dcl, x, y, w, h);
+        }
+    }
+}
+
+void qemu_console_update_displays(QemuConsole *con, int x, int y, int w, int h)
+{
+    DisplayState *s = con->ds;
+    DisplayChangeListener *dcl;
+    DisplaySurface *surface = qemu_console_listener_surface(con);
+
+    if (surface == NULL) {
+        return;
+    }
+    int width = surface_width(surface);
+    int height = surface_height(surface);
+    x = MIN(MAX(x, 0), width);
+    y = MIN(MAX(y, 0), height);
+    w = MIN(w, width - x);
+    h = MIN(h, height - y);
+    if (con->takeover_ops != NULL && con->held_surface != NULL) {
+        con->held_surface_live = true;
+    }
+    dpy_gfx_update_texture(con, surface, x, y, w, h);
     QLIST_FOREACH(dcl, &s->listeners, next) {
         if (con != dcl->con) {
             continue;
@@ -758,6 +860,93 @@ void qemu_console_update_full(QemuConsole *con)
     int h = qemu_console_get_height(con, 0);
 
     qemu_console_update(con, 0, 0, w, h);
+}
+
+void qemu_console_set_takeover(QemuConsole *con, const QemuConsoleTakeoverOps *ops, void *opaque)
+{
+    /* A holder that lets go while the console is blocked would wait for an unblock that no longer reaches it. */
+    bool holder_blocked = con->takeover_ops != NULL && con->takeover_ops->gl_block != NULL && con->gl_block > 0;
+    if (holder_blocked) {
+        con->takeover_ops->gl_block(con->takeover_opaque, false);
+    }
+    con->takeover_ops = ops;
+    con->takeover_opaque = opaque;
+    /* The displays get a surface of their own while the console is held, and the owner's again when it is given back. */
+    if (ops != NULL && con->surface != NULL) {
+        qemu_console_hold_surface(con);
+    }
+    if (ops == NULL) {
+        qemu_console_release_held_surface(con);
+    }
+    /* Given back: the holder has disabled its scanout, and the console shows its surface again, as the device that owns it expects. */
+    if (ops == NULL && con->surface != NULL) {
+        con->scanout.kind = SCANOUT_SURFACE;
+    }
+    if (ops == NULL) {
+        qemu_console_set_zoom(con, 0, 0, 0, 0);
+    }
+}
+
+void qemu_console_draw_overlay(QemuConsole *con, int window_width, int window_height, int picture_x, int picture_y, int picture_width, int picture_height)
+{
+    bool has_overlay = con != NULL && con->takeover_ops != NULL && con->takeover_ops->draw_overlay != NULL;
+    if (!has_overlay) {
+        return;
+    }
+    con->takeover_ops->draw_overlay(con->takeover_opaque, window_width, window_height, picture_x, picture_y, picture_width, picture_height);
+}
+
+void qemu_console_set_scaling(QemuConsole *con, QemuConsoleScaling scaling)
+{
+    con->scaling = scaling;
+}
+
+QemuConsoleScaling qemu_console_get_scaling(QemuConsole *con)
+{
+    if (con == NULL) {
+        return QEMU_CONSOLE_SCALING_UNSET;
+    }
+    return con->scaling;
+}
+
+void qemu_console_set_zoom(QemuConsole *con, int x, int y, int width, int height)
+{
+    con->zoom_x = x;
+    con->zoom_y = y;
+    con->zoom_width = width;
+    con->zoom_height = height;
+}
+
+bool qemu_console_get_zoom(QemuConsole *con, int *x, int *y, int *width, int *height)
+{
+    bool zoomed = con != NULL && con->zoom_width > 0 && con->zoom_height > 0;
+    if (!zoomed) {
+        return false;
+    }
+    *x = con->zoom_x;
+    *y = con->zoom_y;
+    *width = con->zoom_width;
+    *height = con->zoom_height;
+    return true;
+}
+
+/* fvm3dx: see qemu_console_set_device_hotkey(). */
+static QemuDeviceHotkeyHandler device_hotkey_handler;
+static void *device_hotkey_opaque;
+
+void qemu_console_set_device_hotkey(QemuDeviceHotkeyHandler handler, void *opaque)
+{
+    device_hotkey_handler = handler;
+    device_hotkey_opaque = opaque;
+}
+
+bool qemu_console_device_hotkey(char key)
+{
+    if (device_hotkey_handler == NULL) {
+        return false;
+    }
+    bool taken = device_hotkey_handler(device_hotkey_opaque, key);
+    return taken;
 }
 
 void qemu_console_set_surface(QemuConsole *con,
@@ -788,11 +977,16 @@ void qemu_console_set_surface(QemuConsole *con,
     con->scanout.kind = SCANOUT_SURFACE;
     con->surface = new_surface;
     dpy_gfx_create_texture(con, new_surface);
-    QLIST_FOREACH(dcl, &s->listeners, next) {
-        if (con != dcl->con) {
-            continue;
+    if (con->takeover_ops != NULL) {
+        /* fvm3dx: the displays of a held console keep a surface of their own, now in the new size. */
+        qemu_console_hold_surface(con);
+    } else {
+        QLIST_FOREACH(dcl, &s->listeners, next) {
+            if (con != dcl->con) {
+                continue;
+            }
+            displaychangelistener_gfx_switch(dcl, new_surface, surface ? FALSE : TRUE);
         }
-        displaychangelistener_gfx_switch(dcl, new_surface, surface ? FALSE : TRUE);
     }
     dpy_gfx_destroy_texture(con, old_surface);
     qemu_free_displaysurface(old_surface);
@@ -1325,6 +1519,10 @@ int qemu_console_get_width(QemuConsole *con, int fallback)
     if (con == NULL) {
         return fallback;
     }
+    /* fvm3dx: while a console is held, the device that owns it keeps working with its surface, whatever the holder shows. */
+    if (con->takeover_ops != NULL && con->surface != NULL) {
+        return surface_width(con->surface);
+    }
     switch (con->scanout.kind) {
     case SCANOUT_DMABUF:
         return qemu_dmabuf_get_width(con->scanout.dmabuf);
@@ -1341,6 +1539,9 @@ int qemu_console_get_height(QemuConsole *con, int fallback)
 {
     if (con == NULL) {
         return fallback;
+    }
+    if (con->takeover_ops != NULL && con->surface != NULL) {
+        return surface_height(con->surface);
     }
     switch (con->scanout.kind) {
     case SCANOUT_DMABUF:
@@ -1372,8 +1573,22 @@ void qemu_console_resize(QemuConsole *s, int width, int height)
     qemu_console_set_surface(s, surface);
 }
 
+DisplaySurface *qemu_console_shown_surface(QemuConsole *con)
+{
+    bool read_back = con->takeover_ops != NULL && con->held_surface != NULL && con->held_surface_live;
+    if (read_back) {
+        return con->held_surface;
+    }
+    DisplaySurface *surface = qemu_console_surface(con);
+    return surface;
+}
+
 DisplaySurface *qemu_console_surface(QemuConsole *console)
 {
+    /* fvm3dx: the device that owns a held console keeps drawing into its surface while the holder shows a scanout on it. */
+    if (console->takeover_ops != NULL) {
+        return console->surface;
+    }
     switch (console->scanout.kind) {
     case SCANOUT_SURFACE:
         return console->surface;

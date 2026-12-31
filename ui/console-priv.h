@@ -25,6 +25,19 @@ struct QemuConsole {
     const GraphicHwOps *hw_ops;
     void *hw;
     CoQueue dump_queue;
+    /* fvm3dx: the device holding this console, see qemu_console_set_takeover(). */
+    const QemuConsoleTakeoverOps *takeover_ops;
+    void *takeover_opaque;
+    /* fvm3dx: the displays' own surface while the console is held, and whether a display has read the scanout back into it since. */
+    DisplaySurface *held_surface;
+    bool held_surface_live;
+    /* fvm3dx: see qemu_console_set_scaling(). */
+    QemuConsoleScaling scaling;
+    /* fvm3dx: see qemu_console_set_zoom(); no zoom while the width or the height is 0. */
+    int zoom_x;
+    int zoom_y;
+    int zoom_width;
+    int zoom_height;
 
     QTAILQ_ENTRY(QemuConsole) next;
 };

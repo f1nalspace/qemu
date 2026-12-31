@@ -14,6 +14,8 @@ typedef struct qemu_edid_info {
     uint32_t    maxx;
     uint32_t    maxy;
     uint32_t    refresh_rate;
+    /* fvm3dx: the highest refresh rate in Hz a display driver offers, it lifts the range limits; 0 keeps them */
+    uint32_t    vrefresh_max;
 } qemu_edid_info;
 
 void qemu_edid_generate(uint8_t *edid, size_t size,

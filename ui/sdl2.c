@@ -72,8 +72,17 @@ static void sdl_update_caption(struct sdl2_console *scon);
 static struct sdl2_console *get_scon_from_window(uint32_t window_id)
 {
     int i;
+    SDL_Window *window = SDL_GetWindowFromID(window_id);
+    /*
+     * fvm3dx: an event without a window (window_id 0, which SDL sends for a grabbed mouse when no window has the focus) must not match a
+     * console whose window is gone -- such as the fvm3dx device's own console while the device holds the VGA's. Its window size is 0 x 0,
+     * and handle_mousemotion() divides by it.
+     */
+    if (window == NULL) {
+        return NULL;
+    }
     for (i = 0; i < sdl2_num_outputs; i++) {
-        if (sdl2_console[i].real_window == SDL_GetWindowFromID(window_id)) {
+        if (sdl2_console[i].real_window == window) {
             return &sdl2_console[i];
         }
     }
@@ -161,6 +170,117 @@ void sdl2_window_resize(struct sdl2_console *scon)
     SDL_SetWindowSize(scon->real_window,
                       surface_width(scon->surface),
                       surface_height(scon->surface));
+}
+
+/*
+ * fvm3dx: the picture keeps its aspect ratio or fills the window, as the console's scaling says; without one, QEMU's own way. A zoom part of the
+ * scanout fills the window either way. Drawing (sdl2-gl.c) and the absolute pointer (sdl2_window_point_to_surface()) both go through this
+ * rectangle. The 2D renderer always fills the window.
+ */
+void sdl2_picture_rectangle(struct sdl2_console *scon, int window_width, int window_height, SDL_Rect *rectangle)
+{
+    rectangle->x = 0;
+    rectangle->y = 0;
+    rectangle->w = window_width;
+    rectangle->h = window_height;
+#ifdef CONFIG_OPENGL
+    if (!scon->opengl) {
+        return;
+    }
+    int picture_width = 0;
+    int picture_height = 0;
+    if (scon->scanout_mode) {
+        picture_width = scon->guest_fb.width;
+        picture_height = scon->guest_fb.height;
+    } else if (scon->surface != NULL) {
+        picture_width = surface_width(scon->surface);
+        picture_height = surface_height(scon->surface);
+    }
+    QemuConsoleScaling scaling = qemu_console_get_scaling(scon->dcl.con);
+    if (scaling == QEMU_CONSOLE_SCALING_UNSET) {
+        /* QEMU's own way: a surface keeps its aspect ratio (surface_gl_setup_viewport()), a scanout fills the window (egl_fb_blit()). */
+        scaling = scon->scanout_mode ? QEMU_CONSOLE_SCALING_STRETCH : QEMU_CONSOLE_SCALING_ASPECT;
+    }
+    bool sized = picture_width > 0 && picture_height > 0 && window_width > 0 && window_height > 0;
+    if (!sized) {
+        return;
+    }
+    /*
+     * A zoom fills the window with a part of the scanout (qemu_console_get_zoom()): the whole picture is drawn so large that the part lands there,
+     * the rest lies outside the window. Keeping the part's aspect ratio, the scale is the window's side over the part's, as a fraction; stretched,
+     * each direction has its own.
+     */
+    int zoom_x = 0;
+    int zoom_y = 0;
+    int zoom_width = 0;
+    int zoom_height = 0;
+    bool zoomed = scon->scanout_mode && qemu_console_get_zoom(scon->dcl.con, &zoom_x, &zoom_y, &zoom_width, &zoom_height);
+    bool keeps_aspect = scaling == QEMU_CONSOLE_SCALING_ASPECT;
+    if (zoomed && !keeps_aspect) {
+        int64_t stretched_left = (int64_t)zoom_x * window_width / zoom_width;
+        int64_t stretched_top = (int64_t)zoom_y * window_height / zoom_height;
+        rectangle->x = -stretched_left;
+        rectangle->y = -stretched_top;
+        rectangle->w = (int64_t)picture_width * window_width / zoom_width;
+        rectangle->h = (int64_t)picture_height * window_height / zoom_height;
+        return;
+    }
+    if (!keeps_aspect) {
+        return;
+    }
+    /* The space the picture leaves goes to two bars of the same size. */
+    const int bar_count = 2;
+    if (zoomed) {
+        int64_t window_cross_zoom = (int64_t)window_width * zoom_height;
+        int64_t zoom_cross_window = (int64_t)zoom_width * window_height;
+        bool width_limits = window_cross_zoom <= zoom_cross_window;
+        int64_t scale_numerator = width_limits ? window_width : window_height;
+        int64_t scale_denominator = width_limits ? zoom_width : zoom_height;
+        int64_t shown_width = (int64_t)zoom_width * scale_numerator / scale_denominator;
+        int64_t shown_height = (int64_t)zoom_height * scale_numerator / scale_denominator;
+        int64_t shown_left = (window_width - shown_width) / bar_count;
+        int64_t shown_top = (window_height - shown_height) / bar_count;
+        int64_t zoom_left_scaled = (int64_t)zoom_x * scale_numerator / scale_denominator;
+        int64_t zoom_top_scaled = (int64_t)zoom_y * scale_numerator / scale_denominator;
+        rectangle->x = shown_left - zoom_left_scaled;
+        rectangle->y = shown_top - zoom_top_scaled;
+        rectangle->w = (int64_t)picture_width * scale_numerator / scale_denominator;
+        rectangle->h = (int64_t)picture_height * scale_numerator / scale_denominator;
+        return;
+    }
+    int64_t window_cross = (int64_t)window_width * picture_height;
+    int64_t picture_cross = (int64_t)picture_width * window_height;
+    if (window_cross > picture_cross) {
+        /* Wider than the picture: bars left and right. */
+        rectangle->w = picture_cross / picture_height;
+        rectangle->x = (window_width - rectangle->w) / bar_count;
+    } else if (window_cross < picture_cross) {
+        /* Taller than the picture: bars above and below. */
+        rectangle->h = window_cross / picture_width;
+        rectangle->y = (window_height - rectangle->h) / bar_count;
+    }
+#endif
+}
+
+/* fvm3dx: a pointer position in the window, in the coordinates of the console's surface; over a bar it is held at the picture's edge. */
+static void sdl2_window_point_to_surface(struct sdl2_console *scon, int window_x, int window_y, int *surface_x, int *surface_y)
+{
+    int window_width = 0;
+    int window_height = 0;
+    SDL_GetWindowSize(scon->real_window, &window_width, &window_height);
+    SDL_Rect picture;
+    sdl2_picture_rectangle(scon, window_width, window_height, &picture);
+    if (picture.w <= 0 || picture.h <= 0) {
+        *surface_x = 0;
+        *surface_y = 0;
+        return;
+    }
+    int inside_x = MIN(MAX(window_x - picture.x, 0), picture.w - 1);
+    int inside_y = MIN(MAX(window_y - picture.y, 0), picture.h - 1);
+    int surface_w = surface_width(scon->surface);
+    int surface_h = surface_height(scon->surface);
+    *surface_x = (int64_t)inside_x * surface_w / picture.w;
+    *surface_y = (int64_t)inside_y * surface_h / picture.h;
 }
 
 static void sdl2_redraw(struct sdl2_console *scon)
@@ -424,6 +544,18 @@ static void handle_keydown(SDL_Event *ev)
             toggle_full_screen(scon);
             scon->gui_keysym = true;
             break;
+        case SDL_SCANCODE_T:
+            /* fvm3dx: Ctrl+Alt+T switches the device's frame capture on and off (qemu_console_device_hotkey()). */
+            if (qemu_console_device_hotkey('t')) {
+                scon->gui_keysym = true;
+            }
+            break;
+        case SDL_SCANCODE_S:
+            /* fvm3dx: Ctrl+Alt+S switches the device's scaling on to the next mode (qemu_console_device_hotkey()). */
+            if (qemu_console_device_hotkey('s')) {
+                scon->gui_keysym = true;
+            }
+            break;
         case SDL_SCANCODE_G:
             scon->gui_keysym = true;
             if (!gui_grab) {
@@ -506,6 +638,10 @@ static void handle_mousemotion(SDL_Event *ev)
     }
 
     SDL_GetWindowSize(scon->real_window, &scr_w, &scr_h);
+    /* fvm3dx: the scaling below divides by the window size. */
+    if (scr_w <= 0 || scr_h <= 0) {
+        return;
+    }
     if (qemu_input_is_absolute(scon->dcl.con) || absolute_enabled) {
         max_x = scr_w - 1;
         max_y = scr_h - 1;
@@ -522,8 +658,8 @@ static void handle_mousemotion(SDL_Event *ev)
     }
     surf_w = surface_width(scon->surface);
     surf_h = surface_height(scon->surface);
-    x = (int64_t)ev->motion.x * surf_w / scr_w;
-    y = (int64_t)ev->motion.y * surf_h / scr_h;
+    /* fvm3dx: through the rectangle the picture is shown in, so the pointer lands where it is seen. */
+    sdl2_window_point_to_surface(scon, ev->motion.x, ev->motion.y, &x, &y);
     dx = (int64_t)ev->motion.xrel * surf_w / scr_w;
     dy = (int64_t)ev->motion.yrel * surf_h / scr_h;
     if (gui_grab || qemu_input_is_absolute(scon->dcl.con) || absolute_enabled) {
@@ -536,16 +672,15 @@ static void handle_mousebutton(SDL_Event *ev)
     int buttonstate = SDL_GetMouseState(NULL, NULL);
     SDL_MouseButtonEvent *bev;
     struct sdl2_console *scon = get_scon_from_window(ev->button.windowID);
-    int scr_w, scr_h, x, y;
+    int x, y;
 
     if (!scon || !qemu_console_is_graphic(scon->dcl.con)) {
         return;
     }
 
     bev = &ev->button;
-    SDL_GetWindowSize(scon->real_window, &scr_w, &scr_h);
-    x = (int64_t)bev->x * surface_width(scon->surface) / scr_w;
-    y = (int64_t)bev->y * surface_height(scon->surface) / scr_h;
+    /* fvm3dx: through the rectangle the picture is shown in, like a motion. */
+    sdl2_window_point_to_surface(scon, bev->x, bev->y, &x, &y);
 
     if (!gui_grab && !qemu_input_is_absolute(scon->dcl.con)) {
         if (ev->type == SDL_MOUSEBUTTONUP && bev->button == SDL_BUTTON_LEFT) {

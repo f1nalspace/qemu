@@ -712,6 +712,11 @@ uint32_t vbe_ioport_read_data(void *opaque, uint32_t addr)
         }
     } else if (s->vbe_index == VBE_DISPI_INDEX_VIDEO_MEMORY_64K) {
         val = s->vbe_size / (64 * KiB);
+    } else if (s->vbe_index == VBE_DISPI_INDEX_REFRESH_RATE_COUNT) {
+        val = s->refresh_rate_count;
+    } else if (s->vbe_index >= VBE_DISPI_INDEX_REFRESH_RATE_FIRST &&
+               s->vbe_index < VBE_DISPI_INDEX_REFRESH_RATE_FIRST + s->refresh_rate_count) {
+        val = s->refresh_rates[s->vbe_index - VBE_DISPI_INDEX_REFRESH_RATE_FIRST];
     } else {
         val = 0;
     }

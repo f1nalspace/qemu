@@ -356,7 +356,8 @@ qmp_screendump(const char *filename, const char *device,
      * further graphic update are possible until it is released.  Take
      * an image ref before that.
      */
-    surface = qemu_console_surface(con);
+    /* fvm3dx: a console held by a device shows what a display read back, not the owner's surface. */
+    surface = qemu_console_shown_surface(con);
     if (!surface) {
         error_setg(errp, "no surface");
         object_unref(con);

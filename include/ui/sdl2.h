@@ -58,6 +58,8 @@ struct sdl2_console {
 void sdl2_window_create(struct sdl2_console *scon);
 void sdl2_window_destroy(struct sdl2_console *scon);
 void sdl2_window_resize(struct sdl2_console *scon);
+/* fvm3dx: where the console's picture goes in a window of window_width x window_height, origin top left (qemu_console_get_scaling()). */
+void sdl2_picture_rectangle(struct sdl2_console *scon, int window_width, int window_height, SDL_Rect *rectangle);
 void sdl2_poll_events(struct sdl2_console *scon);
 
 void sdl2_process_key(struct sdl2_console *scon,

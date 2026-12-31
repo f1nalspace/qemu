@@ -37,6 +37,8 @@
 #include "hw/display/edid.h"
 #include "qom/object.h"
 #include "hw/acpi/acpi_aml_interface.h"
+#include "qapi/error.h"
+#include "qemu/cutils.h"
 
 enum vga_pci_flags {
     PCI_VGA_FLAG_ENABLE_MMIO = 1,
@@ -49,6 +51,8 @@ struct PCIVGAState {
     VGACommonState vga;
     uint32_t flags;
     qemu_edid_info edid_info;
+    /* fvm3dx: the property refresh-rates, whole Hz separated by colons ("60:120:144") */
+    char *refresh_rates_text;
     MemoryRegion mmio;
     MemoryRegion mrs[4];
     uint8_t edid[384];
@@ -215,7 +219,7 @@ void pci_std_vga_mmio_region_init(VGACommonState *s,
                                 &subs[0]);
 
     memory_region_init_io(&subs[1], owner, &pci_vga_bochs_ops, s,
-                          "bochs dispi interface", PCI_VGA_BOCHS_SIZE);
+                          "bochs dispi interface", PCI_VGA_BOCHS_REFRESH_RATES_SIZE);
     memory_region_add_subregion(parent, PCI_VGA_BOCHS_OFFSET,
                                 &subs[1]);
 
@@ -233,12 +237,49 @@ void pci_std_vga_mmio_region_init(VGACommonState *s,
     }
 }
 
+/*
+ * fvm3dx: the property refresh-rates into the rates the bochs registers report and the EDID's highest rate. At most
+ * VBE_DISPI_REFRESH_RATES_MAX, each from 1 to 255 Hz -- what one byte of the EDID's range limits holds.
+ */
+static bool pci_std_vga_parse_refresh_rates(PCIVGAState *d, Error **errp)
+{
+    VGACommonState *s = &d->vga;
+    const unsigned int highest_rate = 255;
+    const int decimal_base = 10;
+
+    s->refresh_rate_count = 0;
+    if (!d->refresh_rates_text || !d->refresh_rates_text[0]) {
+        return true;
+    }
+    g_auto(GStrv) fields = g_strsplit(d->refresh_rates_text, ":", -1);
+    for (int i = 0; fields[i]; i++) {
+        unsigned int rate = 0;
+        if (s->refresh_rate_count >= VBE_DISPI_REFRESH_RATES_MAX) {
+            error_setg(errp, "refresh-rates: at most %d rates", VBE_DISPI_REFRESH_RATES_MAX);
+            return false;
+        }
+        int parse_result = qemu_strtoui(fields[i], NULL, decimal_base, &rate);
+        if (parse_result < 0 || rate == 0 || rate > highest_rate) {
+            error_setg(errp, "refresh-rates: '%s' is no rate from 1 to %u Hz", fields[i], highest_rate);
+            return false;
+        }
+        s->refresh_rates[s->refresh_rate_count] = rate;
+        s->refresh_rate_count++;
+        d->edid_info.vrefresh_max = MAX(d->edid_info.vrefresh_max, rate);
+    }
+    return true;
+}
+
 static void pci_std_vga_realize(PCIDevice *dev, Error **errp)
 {
     PCIVGAState *d = PCI_VGA(dev);
     VGACommonState *s = &d->vga;
     bool qext = false;
     bool edid = false;
+
+    if (!pci_std_vga_parse_refresh_rates(d, errp)) {
+        return;
+    }
 
     /* vga + console init */
     if (!vga_common_init(s, OBJECT(dev), errp)) {
@@ -338,6 +379,7 @@ static const Property vga_pci_properties[] = {
     DEFINE_PROP_BIT("edid",
                     PCIVGAState, flags, PCI_VGA_FLAG_ENABLE_EDID, true),
     DEFINE_EDID_PROPERTIES(PCIVGAState, edid_info),
+    DEFINE_PROP_STRING("refresh-rates", PCIVGAState, refresh_rates_text),
 };
 
 static const Property secondary_pci_properties[] = {

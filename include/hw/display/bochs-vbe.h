@@ -21,6 +21,13 @@
 #define VBE_DISPI_INDEX_Y_OFFSET        0x9
 #define VBE_DISPI_INDEX_NB              0xa /* size of vbe_regs[] */
 #define VBE_DISPI_INDEX_VIDEO_MEMORY_64K 0xa /* read-only, not in vbe_regs */
+/*
+ * fvm3dx: read-only, not in vbe_regs -- the refresh rates in whole Hz a display driver may offer with every mode, the std VGA's property
+ * refresh-rates (the rates of the host's screen). First their count, 0 without the property, then one rate per index.
+ */
+#define VBE_DISPI_INDEX_REFRESH_RATE_COUNT 0x10
+#define VBE_DISPI_INDEX_REFRESH_RATE_FIRST 0x11
+#define VBE_DISPI_REFRESH_RATES_MAX        15
 
 /* VBE_DISPI_INDEX_ID */
 #define VBE_DISPI_ID0                   0xB0C0
@@ -55,6 +62,8 @@
 /* bochs vbe register region */
 #define PCI_VGA_BOCHS_OFFSET  0x500
 #define PCI_VGA_BOCHS_SIZE    (0x0b * 2)
+/* fvm3dx: the std VGA's window reaches the refresh rate registers as well */
+#define PCI_VGA_BOCHS_REFRESH_RATES_SIZE ((VBE_DISPI_INDEX_REFRESH_RATE_FIRST + VBE_DISPI_REFRESH_RATES_MAX) * 2)
 
 /* qemu extension register region */
 #define PCI_VGA_QEXT_OFFSET   0x600

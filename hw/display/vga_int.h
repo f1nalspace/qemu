@@ -111,6 +111,9 @@ typedef struct VGACommonState {
     uint32_t vbe_start_addr;
     uint32_t vbe_line_offset;
     uint32_t vbe_bank_mask;
+    /* fvm3dx: the refresh rates in Hz the bochs registers report (VBE_DISPI_INDEX_REFRESH_RATE_COUNT) */
+    uint16_t refresh_rate_count;
+    uint16_t refresh_rates[VBE_DISPI_REFRESH_RATES_MAX];
     /* display refresh support */
     QemuConsole *con;
     uint32_t font_offsets[2];

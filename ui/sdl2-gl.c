@@ -55,9 +55,23 @@ static void sdl2_gl_render_surface(struct sdl2_console *scon)
     SDL_GL_MakeCurrent(scon->real_window, scon->winctx);
 
     SDL_GetWindowSize(scon->real_window, &ww, &wh);
-    surface_gl_setup_viewport(scon->gls, scon->surface, ww, wh);
+    /* fvm3dx: the rectangle the pointer goes through as well; GL counts its rows from the bottom. */
+    SDL_Rect picture;
+    sdl2_picture_rectangle(scon, ww, wh, &picture);
+    int picture_bottom = wh - picture.y - picture.h;
+    glViewport(picture.x, picture_bottom, picture.w, picture.h);
 
-    surface_gl_render_texture(scon->gls, scon->surface);
+    QemuConsoleScaling scaling = qemu_console_get_scaling(scon->dcl.con);
+    if (scaling == QEMU_CONSOLE_SCALING_UNSET) {
+        surface_gl_render_texture(scon->gls, scon->surface);
+    } else {
+        /* fvm3dx: black bars like the scanout's, where surface_gl_render_texture() clears dark grey. */
+        const GLfloat black = 0.0f;
+        const bool flipped = false;
+        glClearColor(black, black, black, black);
+        glClear(GL_COLOR_BUFFER_BIT);
+        qemu_gl_run_texture_blit(scon->gls, flipped);
+    }
     SDL_GL_SwapWindow(scon->real_window);
 }
 
@@ -247,8 +261,16 @@ void sdl2_gl_scanout_flush(DisplayChangeListener *dcl,
     SDL_GL_MakeCurrent(scon->real_window, scon->winctx);
 
     SDL_GetWindowSize(scon->real_window, &ww, &wh);
-    egl_fb_setup_default(&scon->win_fb, ww, wh, 0, 0);
+    /* fvm3dx: into the picture's rectangle (sdl2_picture_rectangle()), GL counts its rows from the bottom; the bars egl_fb_blit() clears are black. */
+    SDL_Rect picture;
+    sdl2_picture_rectangle(scon, ww, wh, &picture);
+    int picture_bottom = wh - picture.y - picture.h;
+    egl_fb_setup_default(&scon->win_fb, picture.w, picture.h, picture.x, picture_bottom);
+    const GLfloat black = 0.0f;
+    glClearColor(black, black, black, black);
     egl_fb_blit(&scon->win_fb, &scon->guest_fb, !scon->y0_top);
+    /* fvm3dx: what the console's holder draws over the picture, in the window's own pixels -- the fvm3dx Performance Monitor. */
+    qemu_console_draw_overlay(scon->dcl.con, ww, wh, picture.x, picture.y, picture.w, picture.h);
 
     SDL_GL_SwapWindow(scon->real_window);
 }
