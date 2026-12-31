@@ -41,6 +41,8 @@ struct MC146818RtcState {
     uint64_t next_alarm_time;
     uint16_t irq_reinject_on_ack_count;
     uint32_t irq_coalesced;
+    /* fvm3dx: raised for a periodic tick, and the guest has not read register C since; not migrated, a lost one costs one tick. */
+    bool irq_unacknowledged;
     uint32_t period;
     QEMUTimer *coalesced_timer;
     Notifier clock_reset_notifier;

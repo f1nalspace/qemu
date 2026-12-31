@@ -28,6 +28,7 @@
 #include "qemu/bcd.h"
 #include "hw/acpi/acpi_aml_interface.h"
 #include "hw/intc/kvm_irqcount.h"
+#include "system/whpx.h"
 #include "hw/core/irq.h"
 #include "hw/core/qdev-properties.h"
 #include "hw/core/qdev-properties-system.h"
@@ -106,6 +107,18 @@ void rtc_reset_reinjection(MC146818RtcState *rtc)
 
 static bool rtc_policy_slew_deliver_irq(MC146818RtcState *s)
 {
+    if (whpx_enabled()) {
+        /*
+         * fvm3dx: WHPX does not tell whether an interrupt arrived. The line stays up until the guest reads register C, and a tick raised
+         * before that is lost, so that is what tells it here.
+         */
+        if (s->irq_unacknowledged) {
+            return false;
+        }
+        s->irq_unacknowledged = true;
+        qemu_irq_raise(s->irq);
+        return true;
+    }
     kvm_reset_irq_delivered();
     qemu_irq_raise(s->irq);
     return kvm_get_irq_delivered();
@@ -696,12 +709,18 @@ static uint64_t cmos_ioport_read(void *opaque, hwaddr addr,
         case RTC_REG_C:
             ret = s->cmos_data[s->cmos_index];
             qemu_irq_lower(s->irq);
+            s->irq_unacknowledged = false;
             s->cmos_data[RTC_REG_C] = 0x00;
             if (ret & (REG_C_UF | REG_C_AF)) {
                 check_update_timer(s);
             }
 
-            if(s->irq_coalesced &&
+            /*
+             * fvm3dx: Windows' handler reads the register twice for every interrupt. A tick raised after the first read is taken by the second
+             * one, and the handler counts one tick for both; so with WHPX the next one goes out after the read that finds nothing.
+             */
+            bool handler_done = !whpx_enabled() || !(ret & REG_C_IRQF);
+            if (handler_done && s->irq_coalesced &&
                     (s->cmos_data[RTC_REG_B] & REG_B_PIE) &&
                     s->irq_reinject_on_ack_count < RTC_REINJECT_ON_ACK_COUNT) {
                 s->irq_reinject_on_ack_count++;
@@ -981,6 +1000,7 @@ static void rtc_reset_hold(Object *obj, ResetType type)
     MC146818RtcState *s = MC146818_RTC(obj);
 
     qemu_irq_lower(s->irq);
+    s->irq_unacknowledged = false;
 }
 
 static void rtc_build_aml(AcpiDevAmlIf *adev, Aml *scope)
