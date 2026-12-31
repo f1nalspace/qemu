@@ -910,8 +910,13 @@ static void lsi_do_command(LSIState *s)
             s->msg_action = LSI_MSG_ACTION_DISCONNECT;
             lsi_queue_command(s);
         } else {
-            /* wait command complete */
-            lsi_set_phase(s, PHASE_DI);
+            /*
+             * Wait for the command to complete: the target requests no phase
+             * until it has the status. All command bytes have been sent, so
+             * lsi_command_complete() sees no short transfer.
+             */
+            s->dbc = 0;
+            s->waiting = LSI_DMA_IN_PROGRESS;
         }
     }
 }
