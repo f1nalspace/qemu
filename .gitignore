@@ -20,3 +20,9 @@ GTAGS
 *.swp
 *.patch
 *.gcov
+
+# fvm3dx: sources its build copies in here.
+/hw/fvm3dx/
+/hw/ide/atapi-cdimage.c
+/block/cdimage/
+/include/block/cdimage.h
