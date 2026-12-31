@@ -44,6 +44,13 @@ struct sdl2_console {
     int ignore_hotkeys;
     bool gui_keysym;
     SDL_GLContext winctx;
+#ifdef WIN32
+    /* fvm3dx: the thread that waits for the monitor's blank, see ui/sdl2-gl.c. */
+    struct Sdl2Swapper *swapper;
+    /* The picture that came while that thread was waiting; shown when it is done. */
+    QemuDmaBuf *late_dmabuf;
+    bool late_flush;
+#endif
     QKbdState *kbd;
     bool has_dmabuf;
 #ifdef CONFIG_OPENGL
@@ -56,6 +63,8 @@ struct sdl2_console {
 };
 
 void sdl2_window_create(struct sdl2_console *scon);
+/* fvm3dx: makes the window's context current; on Windows once the thread that swaps is done with it. */
+void sdl2_gl_acquire(struct sdl2_console *scon);
 void sdl2_window_destroy(struct sdl2_console *scon);
 void sdl2_window_resize(struct sdl2_console *scon);
 /* fvm3dx: where the console's picture goes in a window of window_width x window_height, origin top left (qemu_console_get_scaling()). */

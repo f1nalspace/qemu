@@ -32,6 +32,134 @@
 #include "ui/input.h"
 #include "ui/sdl2.h"
 
+#ifdef WIN32
+/*
+ * fvm3dx: SwapBuffers() waits for the monitor's blank here (sdl2_window_create()), up to a whole refresh once a picture queues up in the driver.
+ * On the main loop that would hold the big lock: the guest's sound card would stand still and its processor with it. So a thread of its own
+ * swaps; it has the window's context for that long, and the main loop takes the context back before it draws again.
+ */
+typedef struct Sdl2Swapper {
+    QemuThread thread;
+    QemuMutex mutex;
+    QemuCond wanted;
+    QemuCond done;
+    bool busy;
+    HDC device_context;
+    HGLRC gl_context;
+    QEMUBH *done_bh;
+} Sdl2Swapper;
+
+/* How long the main loop waits at a time before it looks after messages other threads sent to its windows; SwapBuffers() may send some. */
+#define SDL2_SWAPPER_WAIT_MILLISECONDS 1
+
+static void *sdl2_swapper_main(void *opaque)
+{
+    Sdl2Swapper *swapper = opaque;
+
+    qemu_mutex_lock(&swapper->mutex);
+    for (;;) {
+        while (!swapper->busy) {
+            qemu_cond_wait(&swapper->wanted, &swapper->mutex);
+        }
+        qemu_mutex_unlock(&swapper->mutex);
+        wglMakeCurrent(swapper->device_context, swapper->gl_context);
+        SwapBuffers(swapper->device_context);
+        wglMakeCurrent(NULL, NULL);
+        qemu_mutex_lock(&swapper->mutex);
+        swapper->busy = false;
+        qemu_cond_signal(&swapper->done);
+        qemu_bh_schedule(swapper->done_bh);
+    }
+    return NULL;
+}
+
+static bool sdl2_gl_swapping(struct sdl2_console *scon)
+{
+    if (scon->swapper == NULL) {
+        return false;
+    }
+    qemu_mutex_lock(&scon->swapper->mutex);
+    bool busy = scon->swapper->busy;
+    qemu_mutex_unlock(&scon->swapper->mutex);
+    return busy;
+}
+
+/* Main loop: shows the picture that came while the thread was waiting. */
+static void sdl2_gl_swap_done(void *opaque)
+{
+    struct sdl2_console *scon = opaque;
+
+    if (!scon->real_window || sdl2_gl_swapping(scon)) {
+        return;
+    }
+    QemuDmaBuf *dmabuf = scon->late_dmabuf;
+    bool flush = scon->late_flush;
+    scon->late_dmabuf = NULL;
+    scon->late_flush = false;
+    if (dmabuf) {
+        sdl2_gl_scanout_dmabuf(&scon->dcl, dmabuf);
+    }
+    if (flush) {
+        sdl2_gl_scanout_flush(&scon->dcl, 0, 0, 0, 0);
+    }
+}
+
+void sdl2_gl_acquire(struct sdl2_console *scon)
+{
+    Sdl2Swapper *swapper = scon->swapper;
+
+    if (swapper) {
+        qemu_mutex_lock(&swapper->mutex);
+        while (swapper->busy) {
+            bool done = qemu_cond_timedwait(&swapper->done, &swapper->mutex, SDL2_SWAPPER_WAIT_MILLISECONDS);
+            if (!done) {
+                MSG message;
+                qemu_mutex_unlock(&swapper->mutex);
+                PeekMessageW(&message, NULL, 0, 0, PM_NOREMOVE);
+                qemu_mutex_lock(&swapper->mutex);
+            }
+        }
+        qemu_mutex_unlock(&swapper->mutex);
+    }
+    SDL_GL_MakeCurrent(scon->real_window, scon->winctx);
+}
+
+/* The window's context is current, and is not afterwards. */
+static void sdl2_gl_swap(struct sdl2_console *scon)
+{
+    Sdl2Swapper *swapper = scon->swapper;
+
+    if (swapper == NULL) {
+        swapper = g_new0(Sdl2Swapper, 1);
+        qemu_mutex_init(&swapper->mutex);
+        qemu_cond_init(&swapper->wanted);
+        qemu_cond_init(&swapper->done);
+        swapper->done_bh = qemu_bh_new(sdl2_gl_swap_done, scon);
+        scon->swapper = swapper;
+        qemu_thread_create(&swapper->thread, "sdl2-swap", sdl2_swapper_main, swapper, QEMU_THREAD_DETACHED);
+    }
+    HDC device_context = wglGetCurrentDC();
+    HGLRC gl_context = wglGetCurrentContext();
+    SDL_GL_MakeCurrent(scon->real_window, NULL);
+    qemu_mutex_lock(&swapper->mutex);
+    swapper->device_context = device_context;
+    swapper->gl_context = gl_context;
+    swapper->busy = true;
+    qemu_cond_signal(&swapper->wanted);
+    qemu_mutex_unlock(&swapper->mutex);
+}
+#else
+void sdl2_gl_acquire(struct sdl2_console *scon)
+{
+    SDL_GL_MakeCurrent(scon->real_window, scon->winctx);
+}
+
+static void sdl2_gl_swap(struct sdl2_console *scon)
+{
+    SDL_GL_SwapWindow(scon->real_window);
+}
+#endif
+
 static void sdl2_set_scanout_mode(struct sdl2_console *scon, bool scanout)
 {
     if (scon->scanout_mode == scanout) {
@@ -52,7 +180,7 @@ static void sdl2_gl_render_surface(struct sdl2_console *scon)
 {
     int ww, wh;
 
-    SDL_GL_MakeCurrent(scon->real_window, scon->winctx);
+    sdl2_gl_acquire(scon);
 
     SDL_GetWindowSize(scon->real_window, &ww, &wh);
     /* fvm3dx: the rectangle the pointer goes through as well; GL counts its rows from the bottom. */
@@ -72,7 +200,7 @@ static void sdl2_gl_render_surface(struct sdl2_console *scon)
         glClear(GL_COLOR_BUFFER_BIT);
         qemu_gl_run_texture_blit(scon->gls, flipped);
     }
-    SDL_GL_SwapWindow(scon->real_window);
+    sdl2_gl_swap(scon);
 }
 
 void sdl2_gl_update(DisplayChangeListener *dcl,
@@ -86,7 +214,7 @@ void sdl2_gl_update(DisplayChangeListener *dcl,
         return;
     }
 
-    SDL_GL_MakeCurrent(scon->real_window, scon->winctx);
+    sdl2_gl_acquire(scon);
     surface_gl_update_texture(scon->gls, scon->surface, x, y, w, h);
     scon->updates++;
 }
@@ -99,7 +227,7 @@ void sdl2_gl_switch(DisplayChangeListener *dcl,
 
     assert(scon->opengl);
 
-    SDL_GL_MakeCurrent(scon->real_window, scon->winctx);
+    sdl2_gl_acquire(scon);
     surface_gl_destroy_texture(scon->gls, scon->surface);
 
     scon->surface = new_surface;
@@ -161,7 +289,7 @@ QEMUGLContext sdl2_gl_create_context(DisplayGLCtx *dgc,
 
     current_ctx = SDL_GL_GetCurrentContext();
 
-    SDL_GL_MakeCurrent(scon->real_window, scon->winctx);
+    sdl2_gl_acquire(scon);
 
     SDL_GL_SetAttribute(SDL_GL_SHARE_WITH_CURRENT_CONTEXT, 1);
     if (scon->opts->gl == DISPLAY_GL_MODE_ON ||
@@ -214,6 +342,13 @@ void sdl2_gl_scanout_disable(DisplayChangeListener *dcl)
     struct sdl2_console *scon = container_of(dcl, struct sdl2_console, dcl);
 
     assert(scon->opengl);
+#ifdef WIN32
+    scon->late_dmabuf = NULL;
+    scon->late_flush = false;
+    if (scon->real_window) {
+        sdl2_gl_acquire(scon);
+    }
+#endif
     scon->w = 0;
     scon->h = 0;
     sdl2_set_scanout_mode(scon, false);
@@ -237,7 +372,7 @@ void sdl2_gl_scanout_texture(DisplayChangeListener *dcl,
     scon->h = h;
     scon->y0_top = backing_y_0_top;
 
-    SDL_GL_MakeCurrent(scon->real_window, scon->winctx);
+    sdl2_gl_acquire(scon);
 
     sdl2_set_scanout_mode(scon, true);
     egl_fb_setup_for_tex(&scon->guest_fb, backing_width, backing_height,
@@ -257,8 +392,14 @@ void sdl2_gl_scanout_flush(DisplayChangeListener *dcl,
     if (!scon->guest_fb.framebuffer) {
         return;
     }
+#ifdef WIN32
+    if (sdl2_gl_swapping(scon)) {
+        scon->late_flush = true;
+        return;
+    }
+#endif
 
-    SDL_GL_MakeCurrent(scon->real_window, scon->winctx);
+    sdl2_gl_acquire(scon);
 
     SDL_GetWindowSize(scon->real_window, &ww, &wh);
     /* fvm3dx: into the picture's rectangle (sdl2_picture_rectangle()), GL counts its rows from the bottom; the bars egl_fb_blit() clears are black. */
@@ -272,7 +413,7 @@ void sdl2_gl_scanout_flush(DisplayChangeListener *dcl,
     /* fvm3dx: what the console's holder draws over the picture, in the window's own pixels -- the fvm3dx Performance Monitor. */
     qemu_console_draw_overlay(scon->dcl.con, ww, wh, picture.x, picture.y, picture.w, picture.h);
 
-    SDL_GL_SwapWindow(scon->real_window);
+    sdl2_gl_swap(scon);
 }
 
 #ifdef CONFIG_GBM
@@ -283,7 +424,7 @@ void sdl2_gl_scanout_dmabuf(DisplayChangeListener *dcl,
     const int *fds;
 
     assert(scon->opengl);
-    SDL_GL_MakeCurrent(scon->real_window, scon->winctx);
+    sdl2_gl_acquire(scon);
 
     egl_dmabuf_import_texture(dmabuf);
     if (!qemu_dmabuf_get_texture(dmabuf)) {
@@ -339,7 +480,15 @@ void sdl2_gl_scanout_dmabuf(DisplayChangeListener *dcl, QemuDmaBuf *dmabuf)
     if (pixels == NULL) {
         return;
     }
-    SDL_GL_MakeCurrent(scon->real_window, scon->winctx);
+    if (sdl2_gl_swapping(scon)) {
+        /* The device keeps the picture until it has handed over the next one. The first one of all sets the scanout up, so it waits. */
+        if (scon->scanout_mode) {
+            scon->late_dmabuf = dmabuf;
+            return;
+        }
+    }
+    scon->late_dmabuf = NULL;
+    sdl2_gl_acquire(scon);
     uint32_t width = qemu_dmabuf_get_width(dmabuf);
     uint32_t height = qemu_dmabuf_get_height(dmabuf);
     GLuint texture = qemu_dmabuf_get_texture(dmabuf);
@@ -362,10 +511,13 @@ void sdl2_gl_release_dmabuf(DisplayChangeListener *dcl, QemuDmaBuf *dmabuf)
 {
     struct sdl2_console *scon = container_of(dcl, struct sdl2_console, dcl);
     GLuint texture = qemu_dmabuf_get_texture(dmabuf);
+    if (scon->late_dmabuf == dmabuf) {
+        scon->late_dmabuf = NULL;
+    }
     if (texture == 0) {
         return;
     }
-    SDL_GL_MakeCurrent(scon->real_window, scon->winctx);
+    sdl2_gl_acquire(scon);
     glDeleteTextures(1, &texture);
     qemu_dmabuf_set_texture(dmabuf, 0);
 }

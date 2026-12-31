@@ -516,7 +516,12 @@ void sdl2_window_create(struct sdl2_console *scon)
         SDL_SetHint(SDL_HINT_RENDER_BATCHING, "1");
 
         scon->winctx = SDL_GL_CreateContext(scon->real_window);
+#ifdef WIN32
+        /* fvm3dx: a full-screen window of OpenGL goes to the screen past the desktop's compositor, which would keep its pictures whole. */
+        SDL_GL_SetSwapInterval(1);
+#else
         SDL_GL_SetSwapInterval(0);
+#endif
 
         /* fvm3dx: SDL uses WGL on Windows, and asking for EGL there ends QEMU when no EGL library is found. */
 #if defined(CONFIG_OPENGL) && !defined(WIN32)
@@ -537,6 +542,12 @@ void sdl2_window_destroy(struct sdl2_console *scon)
     }
 
     if (scon->winctx) {
+#ifdef WIN32
+        /* fvm3dx: not under the hands of the thread that swaps. */
+        sdl2_gl_acquire(scon);
+        scon->late_dmabuf = NULL;
+        scon->late_flush = false;
+#endif
         SDL_GL_DeleteContext(scon->winctx);
         scon->winctx = NULL;
     }
