@@ -1055,6 +1055,9 @@ void sdl2_poll_events(struct sdl2_console *scon)
         case SDL_WINDOWEVENT:
             handle_windowevent(ev);
             break;
+        case SDL_CLIPBOARDUPDATE:
+            sdl2_clipboard_update();
+            break;
         default:
             break;
         }
@@ -1357,6 +1360,8 @@ static void sdl2_display_init(DisplayState *ds, DisplayOptions *o)
     if (gui_fullscreen) {
         sdl_grab_start(&sdl2_console[0]);
     }
+
+    sdl2_clipboard_init();
 
     /* SDL's event polling (in dpy_refresh) must happen on the main thread. */
     qemu_main = NULL;
