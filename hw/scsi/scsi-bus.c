@@ -1378,6 +1378,10 @@ static int scsi_req_scanner_length(SCSICommand *cmd, SCSIDevice *dev, uint8_t *b
     return 0;
 }
 
+/* The two opcodes MMC uses differently from SPC's MAINTENANCE IN (0xa3) and MAINTENANCE OUT (0xa4) */
+#define MMC_SEND_KEY 0xa3
+#define MMC_REPORT_KEY 0xa4
+
 static void scsi_cmd_xfer_mode(SCSICommand *cmd)
 {
     if (!cmd->xfer) {
@@ -1475,6 +1479,17 @@ int scsi_req_parse_cdb(SCSIDevice *dev, SCSICommand *cmd, uint8_t *buf,
 
     memcpy(cmd->buf, buf, cmd->len);
     scsi_cmd_xfer_mode(cmd);
+    /*
+     * A CD or DVD drive (MMC) has SEND KEY and REPORT KEY where other devices
+     * have MAINTENANCE IN and MAINTENANCE OUT, with the data going the other way.
+     */
+    if (dev->type == TYPE_ROM && cmd->xfer) {
+        if (cmd->buf[0] == MMC_SEND_KEY) {
+            cmd->mode = SCSI_XFER_TO_DEV;
+        } else if (cmd->buf[0] == MMC_REPORT_KEY) {
+            cmd->mode = SCSI_XFER_FROM_DEV;
+        }
+    }
     cmd->lba = scsi_cmd_lba(cmd);
     return 0;
 }
