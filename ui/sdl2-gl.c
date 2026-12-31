@@ -319,6 +319,65 @@ bool sdl2_gl_has_dmabuf(DisplayChangeListener *dcl)
 }
 #endif
 
+#ifdef WIN32
+/*
+ * fvm3dx: Windows has no dmabufs, but the device hands its pictures over as QemuDmaBuf there too, with the pixels in the host's memory
+ * (qemu_dmabuf_set_pixels()). Every call puts them into the texture that belongs to the QemuDmaBuf.
+ */
+void sdl2_gl_scanout_dmabuf(DisplayChangeListener *dcl, QemuDmaBuf *dmabuf)
+{
+    struct sdl2_console *scon = container_of(dcl, struct sdl2_console, dcl);
+    const GLint base_level = 0;
+    const GLint origin = 0;
+    const GLint no_border = 0;
+    const GLint tight_rows = 0;
+    const GLint row_alignment = 4;
+    const bool y0_top = false;
+
+    assert(scon->opengl);
+    void *pixels = qemu_dmabuf_get_pixels(dmabuf);
+    if (pixels == NULL) {
+        return;
+    }
+    SDL_GL_MakeCurrent(scon->real_window, scon->winctx);
+    uint32_t width = qemu_dmabuf_get_width(dmabuf);
+    uint32_t height = qemu_dmabuf_get_height(dmabuf);
+    GLuint texture = qemu_dmabuf_get_texture(dmabuf);
+    if (texture == 0) {
+        glGenTextures(1, &texture);
+        glBindTexture(GL_TEXTURE_2D, texture);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexImage2D(GL_TEXTURE_2D, base_level, GL_RGBA8, width, height, no_border, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+        qemu_dmabuf_set_texture(dmabuf, texture);
+    }
+    glBindTexture(GL_TEXTURE_2D, texture);
+    glPixelStorei(GL_UNPACK_ROW_LENGTH, tight_rows);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, row_alignment);
+    glTexSubImage2D(GL_TEXTURE_2D, base_level, origin, origin, width, height, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+    sdl2_gl_scanout_texture(dcl, texture, y0_top, width, height, origin, origin, width, height, NULL);
+}
+
+void sdl2_gl_release_dmabuf(DisplayChangeListener *dcl, QemuDmaBuf *dmabuf)
+{
+    struct sdl2_console *scon = container_of(dcl, struct sdl2_console, dcl);
+    GLuint texture = qemu_dmabuf_get_texture(dmabuf);
+    if (texture == 0) {
+        return;
+    }
+    SDL_GL_MakeCurrent(scon->real_window, scon->winctx);
+    glDeleteTextures(1, &texture);
+    qemu_dmabuf_set_texture(dmabuf, 0);
+}
+
+bool sdl2_gl_has_dmabuf(DisplayChangeListener *dcl)
+{
+    struct sdl2_console *scon = container_of(dcl, struct sdl2_console, dcl);
+
+    return scon->has_dmabuf;
+}
+#endif
+
 void sdl2_gl_console_init(struct sdl2_console *scon)
 {
     bool hidden = scon->hidden;
@@ -332,7 +391,12 @@ void sdl2_gl_console_init(struct sdl2_console *scon)
      * to the console.  To break this chicken-egg problem we pre-check
      * dma-buf availability beforehand using a dummy SDL window.
      */
+#ifdef WIN32
+    /* fvm3dx: pictures in the host's memory, see sdl2_gl_scanout_dmabuf(). */
+    scon->has_dmabuf = true;
+#else
     scon->has_dmabuf = qemu_egl_has_dmabuf();
+#endif
 
     sdl2_window_destroy(scon);
     qemu_free_displaysurface(scon->surface);

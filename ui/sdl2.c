@@ -518,7 +518,8 @@ void sdl2_window_create(struct sdl2_console *scon)
         scon->winctx = SDL_GL_CreateContext(scon->real_window);
         SDL_GL_SetSwapInterval(0);
 
-#ifdef CONFIG_OPENGL
+        /* fvm3dx: SDL uses WGL on Windows, and asking for EGL there ends QEMU when no EGL library is found. */
+#if defined(CONFIG_OPENGL) && !defined(WIN32)
         qemu_egl_display = eglGetCurrentDisplay();
 #endif
     } else {
@@ -1470,7 +1471,8 @@ static const DisplayChangeListenerOps dcl_gl_ops = {
     .dpy_gl_scanout_texture  = sdl2_gl_scanout_texture,
     .dpy_gl_update           = sdl2_gl_scanout_flush,
 
-#ifdef CONFIG_GBM
+    /* fvm3dx: on Windows for pictures in the host's memory (ui/sdl2-gl.c). */
+#if defined(CONFIG_GBM) || defined(WIN32)
     .dpy_gl_scanout_dmabuf   = sdl2_gl_scanout_dmabuf,
     .dpy_gl_release_dmabuf   = sdl2_gl_release_dmabuf,
     .dpy_has_dmabuf          = sdl2_gl_has_dmabuf,
