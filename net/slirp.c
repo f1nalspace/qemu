@@ -1059,6 +1059,10 @@ static int slirp_smb(SlirpState* s, const char *exported_dir,
             "smb passwd file=%s/smbpasswd\n"
             "security = user\n"
             "map to guest = Bad User\n"
+            /* Windows 9x and 2000/XP speak SMB1 and nothing else, while Samba has
+             * defaulted to SMB2_02 as its minimum since 4.11. Without this the guest
+             * simply never sees the share. This build exists for those guests. */
+            "server min protocol = NT1\n"
             "load printers = no\n"
             "printing = bsd\n"
             "disable spoolss = yes\n"
