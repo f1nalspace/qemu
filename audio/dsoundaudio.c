@@ -70,6 +70,8 @@ typedef struct {
     HWVoiceIn hw;
     LPDIRECTSOUNDCAPTUREBUFFER dsound_capture_buffer;
     bool first_time;
+    /* fvm3dx: the pace of the silence a guest records on a host without a microphone. */
+    RateCtl silence_rate;
 } DSoundVoiceIn;
 
 static const char *dserror(HRESULT hr)
@@ -472,12 +474,57 @@ static size_t dsound_put_buffer_out(HWVoiceOut *hw, void *buf, size_t len)
     return len;
 }
 
+/* fvm3dx: a host without a microphone has no DirectSoundCapture; the guest then records silence, as with QEMU's "none". */
+static int dsound_init_in_or_silence(HWVoiceIn *hw, struct audsettings *as)
+{
+    DSoundVoiceIn *ds = (DSoundVoiceIn *) hw;
+    const int silence_samples = 1024;
+
+    if (AUDIO_DSOUND(hw->s)->dsound_capture) {
+        return dsound_init_in(hw, as);
+    }
+
+    audio_pcm_init_info(&hw->info, as);
+    hw->samples = silence_samples;
+    audio_rate_start(&ds->silence_rate);
+    return 0;
+}
+
+static size_t dsound_read_or_silence(HWVoiceIn *hw, void *buf, size_t size)
+{
+    DSoundVoiceIn *ds = (DSoundVoiceIn *) hw;
+    size_t bytes;
+
+    if (AUDIO_DSOUND(hw->s)->dsound_capture) {
+        return audio_generic_read(hw, buf, size);
+    }
+
+    bytes = audio_rate_get_bytes(&ds->silence_rate, &hw->info, size);
+    audio_pcm_info_clear_buf(&hw->info, buf, bytes / hw->info.bytes_per_frame);
+    return bytes;
+}
+
+/* Fills the emulated buffer with silence; with a microphone the capture buffer of DirectSound takes its place. */
+static void dsound_run_silence_in(HWVoiceIn *hw)
+{
+    if (!AUDIO_DSOUND(hw->s)->dsound_capture) {
+        audio_generic_run_buffer_in(hw);
+    }
+}
+
 static void dsound_enable_in(HWVoiceIn *hw, bool enable)
 {
     HRESULT hr;
     DWORD status;
     DSoundVoiceIn *ds = (DSoundVoiceIn *) hw;
     LPDIRECTSOUNDCAPTUREBUFFER dscb = ds->dsound_capture_buffer;
+
+    if (!AUDIO_DSOUND(hw->s)->dsound_capture) {
+        if (enable) {
+            audio_rate_start(&ds->silence_rate);
+        }
+        return;
+    }
 
     if (!dscb) {
         error_report("dsound: Attempt to control capture voice without a buffer");
@@ -528,6 +575,10 @@ static void *dsound_get_buffer_in(HWVoiceIn *hw, size_t *size)
     int err;
     void *ret;
 
+    if (!AUDIO_DSOUND(hw->s)->dsound_capture) {
+        return audio_generic_get_buffer_in(hw, size);
+    }
+
     hr = IDirectSoundCaptureBuffer_GetCurrentPosition(dscb, NULL, &rpos);
     if (FAILED(hr)) {
         dsound_logerr(hr, "Could not get capture buffer position");
@@ -564,8 +615,14 @@ static void dsound_put_buffer_in(HWVoiceIn *hw, void *buf, size_t len)
 {
     DSoundVoiceIn *ds = (DSoundVoiceIn *) hw;
     LPDIRECTSOUNDCAPTUREBUFFER dscb = ds->dsound_capture_buffer;
-    int err = dsound_unlock_in(dscb, buf, NULL, len, 0);
+    int err;
 
+    if (!AUDIO_DSOUND(hw->s)->dsound_capture) {
+        audio_generic_put_buffer_in(hw, buf, len);
+        return;
+    }
+
+    err = dsound_unlock_in(dscb, buf, NULL, len, 0);
     if (err) {
         error_report("dsound: Failed to unlock buffer");
         return;
@@ -657,8 +714,9 @@ audio_dsound_realize(AudioBackend *abe, Audiodev *dev, Error **errp)
 
     hr = IDirectSoundCapture_Initialize (s->dsound_capture, NULL);
     if (FAILED(hr)) {
-        dserror_set(errp, hr, "Could not initialize DirectSoundCapture");
-        return false;
+        info_report("dsound: the host has no device to record from, so the guest records silence");
+        IDirectSoundCapture_Release(s->dsound_capture);
+        s->dsound_capture = NULL;
     }
 
     hr = IDirectSound_SetCooperativeLevel (
@@ -695,9 +753,10 @@ static void audio_dsound_class_init(ObjectClass *klass, const void *data)
     k->put_buffer_out = dsound_put_buffer_out;
     k->enable_out = dsound_enable_out;
 
-    k->init_in = dsound_init_in;
+    k->init_in = dsound_init_in_or_silence;
     k->fini_in = dsound_fini_in;
-    k->read = audio_generic_read;
+    k->read = dsound_read_or_silence;
+    k->run_buffer_in = dsound_run_silence_in;
     k->get_buffer_in = dsound_get_buffer_in;
     k->put_buffer_in = dsound_put_buffer_in;
     k->enable_in = dsound_enable_in;
