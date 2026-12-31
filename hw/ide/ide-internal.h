@@ -296,6 +296,11 @@
 #define ASC_SAVING_PARAMETERS_NOT_SUPPORTED  0x39
 #define ASC_DATA_PHASE_ERROR                 0x4b
 #define ASC_MEDIA_REMOVAL_PREVENTED          0x53
+#define ASC_ILLEGAL_MODE_FOR_THIS_TRACK      0x64
+
+/* fvm3dx: mode page 0x2A, byte 5 */
+#define MODE_PAGE_CAPABILITIES_CDDA_SUPPORTED 0x01
+#define MODE_PAGE_CAPABILITIES_CDDA_ACCURATE  0x02
 
 #define CFA_NO_ERROR            0x00
 #define CFA_MISC_ERROR          0x09
@@ -434,6 +439,23 @@ void ide_set_inactive(IDEState *s, bool more);
 BlockAIOCB *ide_issue_trim(
         int64_t offset, QEMUIOVector *qiov,
         BlockCompletionFunc *cb, void *cb_opaque, void *opaque);
+/* fvm3dx: CD images with a sheet (atapi-cdimage.c) */
+BlockAIOCB *ide_buffered_readv_bytes(IDEState *s, int64_t offset, QEMUIOVector *iov, BlockCompletionFunc *cb, void *opaque);
+typedef struct IdeCdImage IdeCdImage;
+void ide_cd_image_refresh(IDEState *s);
+bool ide_cd_image_is_dvd(IDEState *s);
+bool ide_cd_range_is_data(IDEState *s, int64_t lba, int64_t count);
+int ide_cd_prepare_read_user_data(IDEState *s, int64_t lba);
+int ide_cd_prepare_read_cd(IDEState *s, int64_t lba, int64_t count, const uint8_t *packet, int *asc);
+void ide_cd_assemble_sectors(IDEState *s, int64_t lba, int count);
+int ide_cd_read_raw_sectors_pio(IDEState *s, int count, BlockCompletionFunc *cb);
+BlockAIOCB *ide_cd_read_raw_sectors_dma(IDEState *s, BlockCompletionFunc *cb);
+int ide_cd_read_toc(IDEState *s, uint8_t *buf, bool msf, int start_track);
+int ide_cd_read_toc_session(IDEState *s, uint8_t *buf, bool msf);
+int ide_cd_read_toc_raw(IDEState *s, uint8_t *buf);
+void ide_cd_fill_disc_information(IDEState *s, uint8_t *buf);
+int ide_cd_read_subchannel(IDEState *s, uint8_t *buf, int *asc);
+
 BlockAIOCB *ide_buffered_readv(IDEState *s, int64_t sector_num,
                                QEMUIOVector *iov, int nb_sectors,
                                BlockCompletionFunc *cb, void *opaque);

@@ -189,6 +189,101 @@
   } }
 
 ##
+# @CdImageInfoMedium:
+#
+# The medium a CD image describes.
+#
+# @cd: a CD
+#
+# @dvd: a DVD
+#
+# Since: 11.1
+##
+{ 'enum': 'CdImageInfoMedium',
+  'data': [ 'cd', 'dvd' ] }
+
+##
+# @CdImageInfoTrackMode:
+#
+# What a track of a CD image holds.
+#
+# @audio: audio (CD-DA)
+#
+# @mode1: data in mode 1
+#
+# @mode2: data in mode 2, formless or CD-ROM XA
+#
+# Since: 11.1
+##
+{ 'enum': 'CdImageInfoTrackMode',
+  'data': [ 'audio', 'mode1', 'mode2' ] }
+
+##
+# @CdImageInfoTrack:
+#
+# A track of a CD image.  Positions are LBAs; LBA 0 is MSF 00:02:00.
+#
+# @number: track number
+#
+# @session: session the track belongs to
+#
+# @mode: what the track holds
+#
+# @control: control nibble of the Q subchannel
+#
+# @index0: LBA of index 0, the start of the pregap
+#
+# @start: LBA of index 1, where the TOC says the track starts
+#
+# @end: first LBA after the track
+#
+# @stored-sector-size: bytes per sector in the file
+#
+# @file: the file the track comes from
+#
+# @isrc: International Standard Recording Code
+#
+# Since: 11.1
+##
+{ 'struct': 'CdImageInfoTrack',
+  'data': {
+      'number': 'int',
+      'session': 'int',
+      'mode': 'CdImageInfoTrackMode',
+      'control': 'int',
+      'index0': 'int',
+      'start': 'int',
+      'end': 'int',
+      'stored-sector-size': 'int',
+      'file': 'str',
+      '*isrc': 'str'
+  } }
+
+##
+# @ImageInfoSpecificCdImage:
+#
+# @medium: the medium the image describes
+#
+# @sector-size: bytes per sector of the raw view the node shows
+#
+# @lead-out: LBA of the lead-out
+#
+# @mcn: Media Catalog Number
+#
+# @tracks: the tracks
+#
+# Since: 11.1
+##
+{ 'struct': 'ImageInfoSpecificCdImage',
+  'data': {
+      'medium': 'CdImageInfoMedium',
+      'sector-size': 'int',
+      'lead-out': 'int',
+      '*mcn': 'str',
+      'tracks': [ 'CdImageInfoTrack' ]
+  } }
+
+##
 # @ImageInfoSpecificKind:
 #
 # @luks: Since 2.7
@@ -197,10 +292,12 @@
 #
 # @file: Since 8.0
 #
+# @cdimage: CD image described by a sheet (fvm3dx, since 11.1)
+#
 # Since: 1.7
 ##
 { 'enum': 'ImageInfoSpecificKind',
-  'data': [ 'qcow2', 'vmdk', 'luks', 'rbd', 'file' ] }
+  'data': [ 'qcow2', 'vmdk', 'luks', 'rbd', 'file', 'cdimage' ] }
 
 ##
 # @ImageInfoSpecificQCow2Wrapper:
@@ -256,6 +353,16 @@
   'data': { 'data': 'ImageInfoSpecificFile' } }
 
 ##
+# @ImageInfoSpecificCdImageWrapper:
+#
+# @data: image information specific to CD images
+#
+# Since: 11.1
+##
+{ 'struct': 'ImageInfoSpecificCdImageWrapper',
+  'data': { 'data': 'ImageInfoSpecificCdImage' } }
+
+##
 # @ImageInfoSpecific:
 #
 # A discriminated record of image format specific information
@@ -273,7 +380,8 @@
       'vmdk': 'ImageInfoSpecificVmdkWrapper',
       'luks': 'ImageInfoSpecificLUKSWrapper',
       'rbd': 'ImageInfoSpecificRbdWrapper',
-      'file': 'ImageInfoSpecificFileWrapper'
+      'file': 'ImageInfoSpecificFileWrapper',
+      'cdimage': 'ImageInfoSpecificCdImageWrapper'
   } }
 
 ##

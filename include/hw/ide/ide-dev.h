@@ -103,6 +103,8 @@ struct IDEState {
     int32_t io_buffer_index;
     int lba;
     int cd_sector_size;
+    /* fvm3dx: a CD image with a sheet -- its track list and the state of its reads; NULL for an ISO (hw/ide/atapi-cdimage.c) */
+    struct IdeCdImage *cd_image;
     int atapi_dma; /* true if dma is requested for the packet cmd */
     BlockAcctCookie acct;
     BlockAIOCB *pio_aiocb;

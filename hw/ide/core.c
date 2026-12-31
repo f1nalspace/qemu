@@ -684,6 +684,12 @@ BlockAIOCB *ide_buffered_readv(IDEState *s, int64_t sector_num,
                                QEMUIOVector *iov, int nb_sectors,
                                BlockCompletionFunc *cb, void *opaque)
 {
+    return ide_buffered_readv_bytes(s, sector_num << BDRV_SECTOR_BITS, iov, cb, opaque);
+}
+
+/* fvm3dx: the same at a byte offset -- a raw CD sector of 2352 bytes starts on no 512-byte boundary. */
+BlockAIOCB *ide_buffered_readv_bytes(IDEState *s, int64_t offset, QEMUIOVector *iov, BlockCompletionFunc *cb, void *opaque)
+{
     BlockAIOCB *aioreq;
     IDEBufferedRequest *req;
     int c = 0;
@@ -702,7 +708,7 @@ BlockAIOCB *ide_buffered_readv(IDEState *s, int64_t sector_num,
     qemu_iovec_init_buf(&req->qiov, blk_blockalign(s->blk, iov->size),
                         iov->size);
 
-    aioreq = blk_aio_preadv(s->blk, sector_num << BDRV_SECTOR_BITS,
+    aioreq = blk_aio_preadv(s->blk, offset,
                             &req->qiov, 0, ide_buffered_readv_cb, req);
 
     QLIST_INSERT_HEAD(&s->buffered_requests, req, list);
@@ -1199,6 +1205,7 @@ static void ide_cd_change_cb(void *opaque, bool load, Error **errp)
     s->tray_open = !load;
     blk_get_geometry(s->blk, &nb_sectors);
     s->nb_sectors = nb_sectors;
+    ide_cd_image_refresh(s);
 
     /*
      * First indicate to the guest that a CD has been removed.  That's
@@ -2654,6 +2661,7 @@ int ide_init_drive(IDEState *s, IDEDevice *dev, IDEDriveKind kind, Error **errp)
     s->smart_selftest_count = 0;
     if (kind == IDE_CD) {
         blk_set_dev_ops(s->blk, &ide_cd_block_ops, s);
+        ide_cd_image_refresh(s);
     } else {
         if (!blk_is_inserted(s->blk)) {
             error_setg(errp, "Device needs media, but drive is empty");

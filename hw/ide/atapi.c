@@ -28,6 +28,7 @@
 #include "hw/scsi/scsi.h"
 #include "system/block-backend.h"
 #include "scsi/constants.h"
+#include "block/cdimage.h"
 #include "ide-internal.h"
 #include "trace.h"
 
@@ -66,11 +67,17 @@ static inline int media_present(IDEState *s)
 /* XXX: DVDs that could fit on a CD will be reported as a CD */
 static inline int media_is_dvd(IDEState *s)
 {
+    if (s->cd_image) {
+        return media_present(s) && ide_cd_image_is_dvd(s);
+    }
     return (media_present(s) && s->nb_sectors > CD_MAX_SECTORS);
 }
 
 static inline int media_is_cd(IDEState *s)
 {
+    if (s->cd_image) {
+        return media_present(s) && !ide_cd_image_is_dvd(s);
+    }
     return (media_present(s) && s->nb_sectors <= CD_MAX_SECTORS);
 }
 
@@ -110,7 +117,9 @@ static void cd_read_sector_cb(void *opaque, int ret)
 
     block_acct_done(blk_get_stats(s->blk), &s->acct);
 
-    if (s->cd_sector_size == 2352) {
+    if (s->cd_image) {
+        ide_cd_assemble_sectors(s, s->lba, nsec);
+    } else if (s->cd_sector_size == 2352) {
         /* unpack back-to-front so a sector never clobbers an unmoved one */
         for (i = nsec - 1; i >= 0; i--) {
             memmove(s->io_buffer + i * 2352 + 16, s->io_buffer + i * 2048,
@@ -148,6 +157,12 @@ static int cd_read_sector(IDEState *s)
     int et = s->elementary_transfer_size;
     int skip = s->io_buffer_index;
     int nsec = DIV_ROUND_UP(skip + et, s->cd_sector_size);
+
+    /* fvm3dx: a sector of an image with a sheet has the size READ CD asked for */
+    if (s->cd_image) {
+        trace_cd_read_sector(s->lba);
+        return ide_cd_read_raw_sectors_pio(s, nsec, cd_read_sector_cb);
+    }
 
     if (s->cd_sector_size != 2048 && s->cd_sector_size != 2352) {
         block_acct_invalid(blk_get_stats(s->blk), BLOCK_ACCT_READ);
@@ -360,7 +375,10 @@ static void ide_atapi_cmd_read_dma_cb(void *opaque, int ret)
          * the reply data.
          */
         if (s->lba != -1) {
-            if (s->cd_sector_size == 2352) {
+            if (s->cd_image) {
+                n = s->io_buffer_size / s->cd_sector_size;
+                ide_cd_assemble_sectors(s, s->lba, n);
+            } else if (s->cd_sector_size == 2352) {
                 n = 1;
                 cd_data_to_raw(s->io_buffer, s->lba);
             } else {
@@ -381,6 +399,11 @@ static void ide_atapi_cmd_read_dma_cb(void *opaque, int ret)
     }
 
     s->io_buffer_index = 0;
+    if (s->cd_image) {
+        trace_ide_atapi_cmd_read_dma_cb_aio(s, s->lba, s->packet_transfer_size / s->cd_sector_size);
+        s->bus->dma->aiocb = ide_cd_read_raw_sectors_dma(s, ide_atapi_cmd_read_dma_cb);
+        return;
+    }
     if (s->cd_sector_size == 2352) {
         n = 1;
         s->io_buffer_size = s->cd_sector_size;
@@ -915,7 +938,12 @@ static void cmd_mode_sense(IDEState *s, uint8_t *buf)
             /* Claim PLAY_AUDIO capability (0x01) since some Linux
                code checks for this to automount media. */
             buf[12] = 0x71;
-            buf[13] = 3 << 5;
+            /*
+             * fvm3dx: CD-DA commands supported, CD-DA stream accurate (bits 0
+             * and 1): READ CD reads audio sectors, which Windows' digital
+             * playback (redbook.sys) needs.
+             */
+            buf[13] = (3 << 5) | MODE_PAGE_CAPABILITIES_CDDA_SUPPORTED | MODE_PAGE_CAPABILITIES_CDDA_ACCURATE;
             buf[14] = (1 << 0) | (1 << 3) | (1 << 5);
             if (s->tray_locked) {
                 buf[14] |= 1 << 1;
@@ -991,7 +1019,36 @@ static void cmd_read(IDEState *s, uint8_t* buf)
         return;
     }
 
+    /* fvm3dx: an audio track has no user data of 2048 bytes, a real drive refuses READ(10) there */
+    if (s->cd_image) {
+        if (!ide_cd_range_is_data(s, lba, nb_sectors)) {
+            ide_atapi_cmd_error(s, ILLEGAL_REQUEST, ASC_ILLEGAL_MODE_FOR_THIS_TRACK);
+            return;
+        }
+        ide_cd_prepare_read_user_data(s, lba);
+    }
+
     ide_atapi_cmd_read(s, lba, nb_sectors, 2048);
+}
+
+/* fvm3dx: READ CD and READ CD MSF on an image with a sheet -- the sector type, the fields and the subchannel of bytes 1, 9 and 10 */
+static void ide_atapi_read_cd_image(IDEState *s, const uint8_t *buf, int lba, int nb_sectors)
+{
+    int asc = 0;
+    int sector_size = ide_cd_prepare_read_cd(s, lba, nb_sectors, buf, &asc);
+
+    if (sector_size < 0) {
+        ide_atapi_cmd_error(s, ILLEGAL_REQUEST, asc);
+        return;
+    }
+    if (sector_size == 0) {
+        ide_atapi_cmd_ok(s);
+        return;
+    }
+    if (!validate_bcl(s)) {
+        return;
+    }
+    ide_atapi_cmd_read(s, lba, nb_sectors, sector_size);
 }
 
 static void cmd_read_cd(IDEState *s, uint8_t* buf)
@@ -1010,6 +1067,11 @@ static void cmd_read_cd(IDEState *s, uint8_t* buf)
     lba = ldl_be_p(buf + 2);
     if (lba >= total_sectors || lba + nb_sectors - 1 >= total_sectors) {
         ide_atapi_cmd_error(s, ILLEGAL_REQUEST, ASC_LOGICAL_BLOCK_OOR);
+        return;
+    }
+
+    if (s->cd_image) {
+        ide_atapi_read_cd_image(s, buf, lba, nb_sectors);
         return;
     }
 
@@ -1039,6 +1101,55 @@ static void cmd_read_cd(IDEState *s, uint8_t* buf)
                             ASC_INV_FIELD_IN_CMD_PACKET);
         break;
     }
+}
+
+/* fvm3dx: READ CD MSF, only on an image with a sheet; without one the drive does not know the command, as before */
+static void cmd_read_cd_msf(IDEState *s, uint8_t *buf)
+{
+    const int start_msf_offset = 3;
+    const int end_msf_offset = 6;
+    uint64_t total_sectors = s->nb_sectors >> 2;
+    int start;
+    int end;
+
+    if (!s->cd_image) {
+        ide_atapi_cmd_error(s, ILLEGAL_REQUEST, ASC_ILLEGAL_OPCODE);
+        return;
+    }
+    start = cdimage_msf_to_lba(buf[start_msf_offset], buf[start_msf_offset + 1], buf[start_msf_offset + 2]);
+    end = cdimage_msf_to_lba(buf[end_msf_offset], buf[end_msf_offset + 1], buf[end_msf_offset + 2]);
+    if (start < 0 || end < start) {
+        ide_atapi_cmd_error(s, ILLEGAL_REQUEST, ASC_INV_FIELD_IN_CMD_PACKET);
+        return;
+    }
+    if (end == start) {
+        ide_atapi_cmd_ok(s);
+        return;
+    }
+    if (end > total_sectors) {
+        ide_atapi_cmd_error(s, ILLEGAL_REQUEST, ASC_LOGICAL_BLOCK_OOR);
+        return;
+    }
+    ide_atapi_read_cd_image(s, buf, start, end - start);
+}
+
+/* fvm3dx: READ SUB-CHANNEL, only on an image with a sheet; without one the drive does not know the command, as before */
+static void cmd_read_subchannel(IDEState *s, uint8_t *buf)
+{
+    int max_len = lduw_be_p(buf + 7);
+    int asc = 0;
+    int len;
+
+    if (!s->cd_image) {
+        ide_atapi_cmd_error(s, ILLEGAL_REQUEST, ASC_ILLEGAL_OPCODE);
+        return;
+    }
+    len = ide_cd_read_subchannel(s, buf, &asc);
+    if (len < 0) {
+        ide_atapi_cmd_error(s, ILLEGAL_REQUEST, asc);
+        return;
+    }
+    ide_atapi_cmd_reply(s, len, max_len);
 }
 
 static void cmd_seek(IDEState *s, uint8_t* buf)
@@ -1119,12 +1230,21 @@ static void cmd_read_toc_pma_atip(IDEState *s, uint8_t* buf)
 
     switch(format) {
     case 0:
-        len = cdrom_read_toc(total_sectors, buf, msf, start_track);
+        if (s->cd_image) {
+            len = ide_cd_read_toc(s, buf, msf, start_track);
+        } else {
+            len = cdrom_read_toc(total_sectors, buf, msf, start_track);
+        }
         if (len < 0)
             goto error_cmd;
         ide_atapi_cmd_reply(s, len, max_len);
         break;
     case 1:
+        if (s->cd_image) {
+            len = ide_cd_read_toc_session(s, buf, msf);
+            ide_atapi_cmd_reply(s, len, max_len);
+            break;
+        }
         /* multi session : only a single session defined */
         memset(buf, 0, 12);
         buf[1] = 0x0a;
@@ -1133,7 +1253,11 @@ static void cmd_read_toc_pma_atip(IDEState *s, uint8_t* buf)
         ide_atapi_cmd_reply(s, 12, max_len);
         break;
     case 2:
-        len = cdrom_read_toc_raw(total_sectors, buf, msf, start_track);
+        if (s->cd_image) {
+            len = ide_cd_read_toc_raw(s, buf);
+        } else {
+            len = cdrom_read_toc_raw(total_sectors, buf, msf, start_track);
+        }
         if (len < 0)
             goto error_cmd;
         ide_atapi_cmd_reply(s, len, max_len);
@@ -1181,6 +1305,9 @@ static void cmd_read_disc_information(IDEState *s, uint8_t* buf)
     /* 24-31: disc bar code */
     /* 32: disc application code */
     /* 33: number of OPC tables */
+    if (s->cd_image) {
+        ide_cd_fill_disc_information(s, buf);
+    }
 
     ide_atapi_cmd_reply(s, 34, max_len);
 }
@@ -1287,6 +1414,7 @@ static const struct AtapiCmd {
     [ 0x25 ] = { cmd_read_cdvd_capacity,            CHECK_READY },
     [ 0x28 ] = { cmd_read, /* (10) */               CHECK_READY },
     [ 0x2b ] = { cmd_seek,                          CHECK_READY | NONDATA },
+    [ 0x42 ] = { cmd_read_subchannel,               CHECK_READY }, /* fvm3dx */
     [ 0x43 ] = { cmd_read_toc_pma_atip,             CHECK_READY },
     [ 0x46 ] = { cmd_get_configuration,             ALLOW_UA },
     [ 0x4a ] = { cmd_get_event_status_notification, ALLOW_UA },
@@ -1296,6 +1424,7 @@ static const struct AtapiCmd {
     [ 0xad ] = { cmd_read_dvd_structure,            CHECK_READY },
     [ 0xbb ] = { cmd_set_speed,                     NONDATA },
     [ 0xbd ] = { cmd_mechanism_status,              0 },
+    [ 0xb9 ] = { cmd_read_cd_msf,                   CHECK_READY | CONDDATA }, /* fvm3dx */
     [ 0xbe ] = { cmd_read_cd,                       CHECK_READY | CONDDATA },
     /* [1] handler detects and reports not ready condition itself */
 };
