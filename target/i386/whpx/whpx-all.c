@@ -532,6 +532,18 @@ void whpx_set_registers(CPUState *cpu, WHPXStateLevel level)
      * Following MSRs have side effects on the guest or are too heavy for
      * runtime. Limit them to full state update.
      */
+    /*
+     * fvm3dx: after a reset the first processor alone runs, the others wait for
+     * the startup IPI. The hypervisor has them wait when it makes them, but a
+     * restarted guest had all of them run the firmware at once.
+     */
+    if (level == WHPX_LEVEL_RESET_STATE && whpx_irqchip_in_kernel()) {
+        WHV_REGISTER_VALUE activity = {};
+
+        activity.InternalActivity.StartupSuspend = !cpu_is_bsp(X86_CPU(cpu));
+        whpx_set_reg(cpu, WHvRegisterInternalActivityState, activity);
+    }
+
     if (level >= WHPX_LEVEL_RESET_STATE) {
         whpx_set_tsc(cpu);
     }
