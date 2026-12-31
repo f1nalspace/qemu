@@ -39,6 +39,8 @@
 #include <objbase.h>
 #include <dsound.h>
 
+#include "qemu/timer.h"
+#include "qemu/host-utils.h"
 #include "trace.h"
 #include "audio_win_int.h"
 
@@ -59,6 +61,9 @@ typedef struct {
     HWVoiceOut hw;
     LPDIRECTSOUNDBUFFER dsound_buffer;
     bool first_time;
+    /* fvm3dx: when the free space was asked for last, and how much sound was left to play then. */
+    int64_t checked_ns;
+    size_t queued_bytes;
 } DSoundVoiceOut;
 
 typedef struct {
@@ -355,6 +360,7 @@ static void dsound_enable_out(HWVoiceOut *hw, bool enable)
         }
 
         dsound_clear_sample(hw, dsb, s);
+        ds->first_time = true;
 
         hr = IDirectSoundBuffer_Play(dsb, 0, 0, DSBPLAY_LOOPING);
         if (FAILED(hr)) {
@@ -378,12 +384,32 @@ static void dsound_enable_out(HWVoiceOut *hw, bool enable)
     }
 }
 
+/*
+ * fvm3dx: the buffer plays round and round. Once the main loop is held up for longer than there is sound left, the play position overtakes the
+ * write position: old sound plays again, and the buffer looks full although it is empty. The clock tells that, and the voice then starts anew.
+ */
+static bool dsound_ran_dry(HWVoiceOut *hw)
+{
+    DSoundVoiceOut *ds = (DSoundVoiceOut *) hw;
+    int64_t passed_ns = qemu_clock_get_ns(QEMU_CLOCK_REALTIME) - ds->checked_ns;
+    uint64_t played_bytes = muldiv64(passed_ns, hw->info.bytes_per_second, NANOSECONDS_PER_SECOND);
+
+    return played_bytes > ds->queued_bytes;
+}
+
 static size_t dsound_buffer_get_free(HWVoiceOut *hw)
 {
     DSoundVoiceOut *ds = (DSoundVoiceOut *) hw;
     LPDIRECTSOUNDBUFFER dsb = ds->dsound_buffer;
     HRESULT hr;
     DWORD ppos, wpos;
+    size_t free_bytes;
+
+    if (!ds->first_time && dsound_ran_dry(hw)) {
+        trace_dsound_ran_dry(ds->queued_bytes);
+        dsound_clear_sample(hw, dsb, AUDIO_DSOUND(hw->s));
+        ds->first_time = true;
+    }
 
     hr = IDirectSoundBuffer_GetCurrentPosition(
         dsb, &ppos, ds->first_time ? &wpos : NULL);
@@ -393,11 +419,17 @@ static size_t dsound_buffer_get_free(HWVoiceOut *hw)
     }
 
     if (ds->first_time) {
-        hw->pos_emul = wpos;
+        /* fvm3dx: half the buffer of silence first, so there is something to play from while the guest is slow to start its sound. */
+        size_t cushion_bytes = hw->size_emul / 2;
+        cushion_bytes -= cushion_bytes % hw->info.bytes_per_frame;
+        hw->pos_emul = (wpos + cushion_bytes) % hw->size_emul;
         ds->first_time = false;
     }
 
-    return audio_ring_dist(ppos, hw->pos_emul, hw->size_emul);
+    free_bytes = audio_ring_dist(ppos, hw->pos_emul, hw->size_emul);
+    ds->checked_ns = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
+    ds->queued_bytes = hw->size_emul - free_bytes;
+    return free_bytes;
 }
 
 static void *dsound_get_buffer_out(HWVoiceOut *hw, size_t *size)
@@ -435,6 +467,7 @@ static size_t dsound_put_buffer_out(HWVoiceOut *hw, void *buf, size_t len)
         return 0;
     }
     hw->pos_emul = (hw->pos_emul + len) % hw->size_emul;
+    ds->queued_bytes += len;
 
     return len;
 }
