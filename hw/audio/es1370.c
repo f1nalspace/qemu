@@ -32,6 +32,7 @@
 #include "migration/vmstate.h"
 #include "qemu/cutils.h"
 #include "qemu/module.h"
+#include "qemu/bitops.h"
 #include "qemu/error-report.h"
 #include "qom/object.h"
 #include "trace.h"
@@ -458,12 +459,9 @@ static inline uint32_t es1370_fixup (ES1370State *s, uint32_t addr)
     return addr;
 }
 
-static void es1370_write(void *opaque, hwaddr addr, uint64_t val, unsigned size)
+static void es1370_write_register(ES1370State *s, hwaddr addr, uint64_t val)
 {
-    ES1370State *s = opaque;
     struct chan *d = &s->chan[0];
-
-    addr = es1370_fixup (s, addr);
 
     switch (addr) {
     case ES1370_REG_CONTROL:
@@ -527,13 +525,10 @@ static void es1370_write(void *opaque, hwaddr addr, uint64_t val, unsigned size)
     }
 }
 
-static uint64_t es1370_read(void *opaque, hwaddr addr, unsigned size)
+static uint32_t es1370_read_register(ES1370State *s, hwaddr addr)
 {
-    ES1370State *s = opaque;
     uint32_t val;
     struct chan *d = &s->chan[0];
-
-    addr = es1370_fixup (s, addr);
 
     switch (addr) {
     case ES1370_REG_CONTROL:
@@ -599,6 +594,42 @@ static uint64_t es1370_read(void *opaque, hwaddr addr, unsigned size)
         break;
     }
     return val;
+}
+
+/*
+ * fvm3dx: Windows drivers access the registers by bytes and words too. The memory core passes such an access on with its unaligned address,
+ * so the part is merged into its register here; the switches above only know whole registers.
+ */
+static void es1370_write(void *opaque, hwaddr addr, uint64_t val, unsigned size)
+{
+    const unsigned int register_bytes = sizeof(uint32_t);
+    ES1370State *s = opaque;
+    uint32_t fixed_addr = es1370_fixup(s, addr);
+    unsigned int byte_offset = fixed_addr % register_bytes;
+    uint32_t register_addr = fixed_addr - byte_offset;
+    uint32_t register_value = val;
+
+    if (size < register_bytes) {
+        unsigned int shift = byte_offset * BITS_PER_BYTE;
+        uint32_t part_mask = MAKE_64BIT_MASK(shift, size * BITS_PER_BYTE);
+        uint32_t part_value = val << shift;
+        uint32_t current_value = es1370_read_register(s, register_addr);
+
+        register_value = (current_value & ~part_mask) | (part_value & part_mask);
+    }
+    es1370_write_register(s, register_addr, register_value);
+}
+
+static uint64_t es1370_read(void *opaque, hwaddr addr, unsigned size)
+{
+    const unsigned int register_bytes = sizeof(uint32_t);
+    ES1370State *s = opaque;
+    uint32_t fixed_addr = es1370_fixup(s, addr);
+    unsigned int byte_offset = fixed_addr % register_bytes;
+    uint32_t register_value = es1370_read_register(s, fixed_addr - byte_offset);
+
+    /* The memory core cuts the value to the size of the access. */
+    return register_value >> (byte_offset * BITS_PER_BYTE);
 }
 
 static void es1370_transfer_audio (ES1370State *s, struct chan *d, int loop_sel,
@@ -755,7 +786,7 @@ static const MemoryRegionOps es1370_io_ops = {
         .max_access_size = 4,
     },
     .impl = {
-        .min_access_size = 4,
+        .min_access_size = 1,
         .max_access_size = 4,
     },
     .endianness = DEVICE_LITTLE_ENDIAN,
