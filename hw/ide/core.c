@@ -2377,6 +2377,18 @@ void ide_ctrl_write(void *opaque, uint32_t addr, uint32_t val)
 }
 
 /*
+ * The bytes the next PIO data access of the given width moves. The last access of a transfer can be wider than what is left:
+ * with an odd byte count the host moves the last byte as a word with a pad byte, as ATA/ATAPI has it,
+ * and a 32-bit access can meet a rest of 1 to 3 bytes. Such an access takes the rest and ends the transfer.
+ */
+static int ide_data_access_size(IDEState *s, int width)
+{
+    int remaining = s->data_end - s->data_ptr;
+
+    return MIN(remaining, width);
+}
+
+/*
  * Returns true if the running PIO transfer is a PIO out (i.e. data is
  * transferred from the device to the guest), false if it's a PIO in
  */
@@ -2417,12 +2429,16 @@ void ide_data_writew(void *opaque, uint32_t addr, uint32_t val)
 
         *p++ = val;
     } else {
-        if (p + 2 > s->data_end) {
+        uint8_t word[2];
+        int size = ide_data_access_size(s, sizeof(word));
+
+        if (size <= 0) {
             return;
         }
 
-        *(uint16_t *)p = le16_to_cpu(val);
-        p += 2;
+        stw_le_p(word, val);
+        memcpy(p, word, size);
+        p += size;
     }
     s->data_ptr = p;
     if (p >= s->data_end) {
@@ -2452,12 +2468,16 @@ uint32_t ide_data_readw(void *opaque, uint32_t addr)
 
         ret = *p++;
     } else {
-        if (p + 2 > s->data_end) {
+        uint8_t word[2] = { 0 };
+        int size = ide_data_access_size(s, sizeof(word));
+
+        if (size <= 0) {
             return 0;
         }
 
-        ret = cpu_to_le16(*(uint16_t *)p);
-        p += 2;
+        memcpy(word, p, size);
+        ret = lduw_le_p(word);
+        p += size;
     }
     s->data_ptr = p;
     if (p >= s->data_end) {
@@ -2474,6 +2494,8 @@ void ide_data_writel(void *opaque, uint32_t addr, uint32_t val)
     IDEBus *bus = opaque;
     IDEState *s = ide_bus_active_if(bus);
     uint8_t *p;
+    uint8_t longword[4];
+    int size;
 
     trace_ide_data_writel(addr, val, bus, s);
 
@@ -2484,12 +2506,14 @@ void ide_data_writel(void *opaque, uint32_t addr, uint32_t val)
     }
 
     p = s->data_ptr;
-    if (p + 4 > s->data_end) {
+    size = ide_data_access_size(s, sizeof(longword));
+    if (size <= 0) {
         return;
     }
 
-    *(uint32_t *)p = le32_to_cpu(val);
-    p += 4;
+    stl_le_p(longword, val);
+    memcpy(p, longword, size);
+    p += size;
     s->data_ptr = p;
     if (p >= s->data_end) {
         s->status &= ~DRQ_STAT;
@@ -2502,6 +2526,8 @@ uint32_t ide_data_readl(void *opaque, uint32_t addr)
     IDEBus *bus = opaque;
     IDEState *s = ide_bus_active_if(bus);
     uint8_t *p;
+    uint8_t longword[4] = { 0 };
+    int size;
     int ret;
 
     /* PIO data access allowed only when DRQ bit is set. The result of a read
@@ -2512,12 +2538,14 @@ uint32_t ide_data_readl(void *opaque, uint32_t addr)
     }
 
     p = s->data_ptr;
-    if (p + 4 > s->data_end) {
+    size = ide_data_access_size(s, sizeof(longword));
+    if (size <= 0) {
         return 0;
     }
 
-    ret = cpu_to_le32(*(uint32_t *)p);
-    p += 4;
+    memcpy(longword, p, size);
+    ret = ldl_le_p(longword);
+    p += size;
     s->data_ptr = p;
     if (p >= s->data_end) {
         s->status &= ~DRQ_STAT;
