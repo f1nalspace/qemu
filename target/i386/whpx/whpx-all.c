@@ -2692,8 +2692,13 @@ int whpx_vcpu_run(CPUState *cpu)
 
             ret = 1;
             break;
-        case WHvRunVpExitReasonNone:
         case WHvRunVpExitReasonUnrecoverableException:
+            /* fvm3dx: a triple fault resets a PC, and guests restart that way, such as the setup of Windows XP; KVM and TCG do the same. */
+            qemu_system_reset_request(SHUTDOWN_CAUSE_GUEST_RESET);
+            cpu->exception_index = EXCP_INTERRUPT;
+            ret = 1;
+            break;
+        case WHvRunVpExitReasonNone:
         case WHvRunVpExitReasonInvalidVpRegisterValue:
         case WHvRunVpExitReasonUnsupportedFeature:
         default:
