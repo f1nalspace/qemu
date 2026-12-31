@@ -94,6 +94,11 @@ struct PS2MouseState {
     int mouse_dz;
     int mouse_dw;
     uint8_t mouse_buttons;
+    /* fvm3dx: at most one packet per sample period, like a real mouse (hw/input/ps2.c, ps2_mouse_send_sampled). */
+    bool sample_rate_limit;
+    bool report_pending;
+    int64_t next_packet_ns;
+    QEMUTimer *sample_timer;
 };
 
 #define TYPE_PS2_MOUSE_DEVICE "ps2-mouse"

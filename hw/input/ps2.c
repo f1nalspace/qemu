@@ -34,6 +34,8 @@
 #include "system/reset.h"
 #include "system/runstate.h"
 #include "qapi/error.h"
+#include "qemu/timer.h"
+#include "hw/core/qdev-properties.h"
 
 #include "trace.h"
 
@@ -706,16 +708,17 @@ static int ps2_mouse_send_packet(PS2MouseState *s)
     dy1 = s->mouse_dy;
     dz1 = s->mouse_dz;
     dw1 = s->mouse_dw;
-    /* XXX: increase range to 8 bits ? */
-    if (dx1 > 127) {
-        dx1 = 127;
-    } else if (dx1 < -127) {
-        dx1 = -127;
+    /* fvm3dx: with one packet per sample period a packet carries the motion of the whole period, so it uses the full 9-bit range of the protocol (the sign bits sit in the first byte), as a real mouse does. */
+    const int motion_limit = s->sample_rate_limit ? 255 : 127;
+    if (dx1 > motion_limit) {
+        dx1 = motion_limit;
+    } else if (dx1 < -motion_limit) {
+        dx1 = -motion_limit;
     }
-    if (dy1 > 127) {
-        dy1 = 127;
-    } else if (dy1 < -127) {
-        dy1 = -127;
+    if (dy1 > motion_limit) {
+        dy1 = motion_limit;
+    } else if (dy1 < -motion_limit) {
+        dy1 = -motion_limit;
     }
     b = 0x08 | ((dx1 < 0) << 4) | ((dy1 < 0) << 5) | (s->mouse_buttons & 0x07);
     ps2_queue_noirq(ps2, b);
@@ -835,6 +838,71 @@ static void ps2_mouse_event(DeviceState *dev, QemuConsole *src,
     }
 }
 
+/*
+ * fvm3dx: a real mouse reports at most once per sample period, with the motion of the whole period in one packet.
+ * QEMU's input comes in batches -- SDL hands over what it gathered every 10 ms -- and without a limit up to four packets reached the guest within microseconds.
+ * Windows XP's PS/2 mouse driver keeps one packet of such a burst and drops the motion of the others: with a 1000 Hz mouse a game saw a tenth of the motion.
+ * So a packet leaves only when the sample period the guest set has passed since the last one,
+ * the motion in between gathers in mouse_dx/dy, and the sample timer sends what is left.
+ * -global ps2-mouse.sample-rate-limit=off is the old behaviour.
+ */
+static const int default_sample_rate = 100;
+
+static int64_t ps2_mouse_sample_period_ns(PS2MouseState *s)
+{
+    int sample_rate = s->mouse_sample_rate ? s->mouse_sample_rate : default_sample_rate;
+    int64_t period_ns = NANOSECONDS_PER_SECOND / sample_rate;
+    return period_ns;
+}
+
+static void ps2_mouse_send_due(PS2MouseState *s, int64_t now_ns)
+{
+    int64_t period_ns = ps2_mouse_sample_period_ns(s);
+
+    if (!ps2_mouse_send_packet(s)) {
+        /* The queue is full: the guest has not read the last packets yet. */
+        timer_mod(s->sample_timer, now_ns + period_ns);
+        return;
+    }
+    s->next_packet_ns = now_ns + period_ns;
+    bool motion_left = s->mouse_dx || s->mouse_dy || s->mouse_dz || s->mouse_dw;
+    s->report_pending = motion_left;
+    /* A timer still set for the period that just ended would send a second packet right behind this one. */
+    if (motion_left) {
+        timer_mod(s->sample_timer, s->next_packet_ns);
+    } else {
+        timer_del(s->sample_timer);
+    }
+}
+
+static void ps2_mouse_send_sampled(PS2MouseState *s)
+{
+    int64_t now_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+
+    s->report_pending = true;
+    if (now_ns < s->next_packet_ns) {
+        timer_mod(s->sample_timer, s->next_packet_ns);
+        return;
+    }
+    ps2_mouse_send_due(s, now_ns);
+}
+
+static void ps2_mouse_sample_timer(void *opaque)
+{
+    PS2MouseState *s = opaque;
+    bool streaming = (s->mouse_status & MOUSE_STATUS_ENABLED) && !(s->mouse_status & MOUSE_STATUS_REMOTE);
+
+    if (!streaming || !s->report_pending) {
+        return;
+    }
+    int64_t now_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    if (now_ns < s->next_packet_ns) {
+        timer_mod(s->sample_timer, s->next_packet_ns);
+        return;
+    }
+    ps2_mouse_send_due(s, now_ns);
+}
+
 static void ps2_mouse_sync(DeviceState *dev)
 {
     PS2MouseState *s = (PS2MouseState *)dev;
@@ -846,6 +914,10 @@ static void ps2_mouse_sync(DeviceState *dev)
 
     if (s->mouse_buttons) {
         qemu_system_wakeup_request(QEMU_WAKEUP_REASON_OTHER, NULL);
+    }
+    if (!(s->mouse_status & MOUSE_STATUS_REMOTE) && s->sample_rate_limit) {
+        ps2_mouse_send_sampled(s);
+        return;
     }
     if (!(s->mouse_status & MOUSE_STATUS_REMOTE)) {
         /*
@@ -1081,6 +1153,11 @@ static void ps2_mouse_reset_hold(Object *obj, ResetType type)
     s->mouse_dz = 0;
     s->mouse_dw = 0;
     s->mouse_buttons = 0;
+    s->report_pending = false;
+    s->next_packet_ns = 0;
+    if (s->sample_timer) {
+        timer_del(s->sample_timer);
+    }
 }
 
 static const VMStateDescription vmstate_ps2_common = {
@@ -1255,16 +1332,24 @@ static const QemuInputHandler ps2_mouse_handler = {
 static void ps2_mouse_realize(DeviceState *dev, Error **errp)
 {
     PS2State *s = PS2_DEVICE(dev);
+    PS2MouseState *mouse = PS2_MOUSE_DEVICE(dev);
 
     s->hs = qemu_input_handler_register(dev, &ps2_mouse_handler);
+    mouse->sample_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, ps2_mouse_sample_timer, mouse);
 }
 
 static void ps2_mouse_unrealize(DeviceState *dev)
 {
     PS2State *s = PS2_DEVICE(dev);
+    PS2MouseState *mouse = PS2_MOUSE_DEVICE(dev);
 
     g_clear_pointer(&s->hs, qemu_input_handler_unregister);
+    g_clear_pointer(&mouse->sample_timer, timer_free);
 }
+
+static const Property ps2_mouse_properties[] = {
+    DEFINE_PROP_BOOL("sample-rate-limit", PS2MouseState, sample_rate_limit, true),
+};
 
 static void ps2_kbd_class_init(ObjectClass *klass, const void *data)
 {
@@ -1297,6 +1382,7 @@ static void ps2_mouse_class_init(ObjectClass *klass, const void *data)
     resettable_class_set_parent_phases(rc, NULL, ps2_mouse_reset_hold, NULL,
                                        &ps2dc->parent_phases);
     dc->vmsd = &vmstate_ps2_mouse;
+    device_class_set_props(dc, ps2_mouse_properties);
 }
 
 static const TypeInfo ps2_mouse_info = {
