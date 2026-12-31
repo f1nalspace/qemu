@@ -378,10 +378,47 @@ bool sdl2_gl_has_dmabuf(DisplayChangeListener *dcl)
 }
 #endif
 
+#ifdef WIN32
+/*
+ * fvm3dx: before libepoxy looks up a GL function, it asks EGL whether one of its contexts is current, and calls address 0 where there is no
+ * libEGL.dll. These answers take the place of the DLL: none is current. epoxy then asks WGL.
+ */
+static EGLDisplay EGLAPIENTRY sdl2_gl_no_current_display(void)
+{
+    return EGL_NO_DISPLAY;
+}
+
+static EGLContext EGLAPIENTRY sdl2_gl_no_current_context(void)
+{
+    return EGL_NO_CONTEXT;
+}
+
+static EGLBoolean EGLAPIENTRY sdl2_gl_refuse_context_query(EGLDisplay display, EGLContext context, EGLint attribute, EGLint *value)
+{
+    return EGL_FALSE;
+}
+
+static EGLint EGLAPIENTRY sdl2_gl_no_error(void)
+{
+    return EGL_SUCCESS;
+}
+
+static void sdl2_gl_answer_epoxy(void)
+{
+    epoxy_eglGetCurrentDisplay = sdl2_gl_no_current_display;
+    epoxy_eglGetCurrentContext = sdl2_gl_no_current_context;
+    epoxy_eglQueryContext = sdl2_gl_refuse_context_query;
+    epoxy_eglGetError = sdl2_gl_no_error;
+}
+#endif
+
 void sdl2_gl_console_init(struct sdl2_console *scon)
 {
     bool hidden = scon->hidden;
 
+#ifdef WIN32
+    sdl2_gl_answer_epoxy();
+#endif
     scon->hidden = true;
     scon->surface = qemu_create_displaysurface(1, 1);
     sdl2_window_create(scon);
