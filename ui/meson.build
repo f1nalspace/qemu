@@ -169,7 +169,16 @@ if sdl.found()
     'sdl2-input.c',
     'sdl2.c',
   ))
-  sdl_ss.add(when: opengl, if_true: files('sdl2-gl.c'))
+  # fvm3dx: the bars of fvm3dx View, copied in by its build.
+  fvm3dx_view = declare_dependency(include_directories: include_directories('fvm3dx-view'))
+  sdl_ss.add(when: opengl, if_true: [fvm3dx_view, files(
+    'sdl2-gl.c',
+    'fvm3dx-view/fvm3dx-view.c',
+    'fvm3dx-view/fvm3dx-view-gl.c',
+    'fvm3dx-view/fvm3dx-view-libraries.c',
+    'fvm3dx-view/fvm3dx_ui_assets.c',
+    'fvm3dx-view/fvm3dx_ui_theme.c',
+  )])
   sdl_ss.add(when: x11, if_true: files('x_keymap.c'))
   ui_modules += {'sdl' : sdl_ss}
 endif

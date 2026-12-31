@@ -59,6 +59,8 @@ struct sdl2_console {
     egl_fb win_fb;
     bool y0_top;
     bool scanout_mode;
+    /* fvm3dx: the bars of fvm3dx View around the picture, NULL where the window has none (ui/fvm3dx-view/fvm3dx-view.h). */
+    struct Fvm3dxView *view;
 #endif
 };
 
@@ -69,6 +71,10 @@ void sdl2_window_destroy(struct sdl2_console *scon);
 void sdl2_window_resize(struct sdl2_console *scon);
 /* fvm3dx: where the console's picture goes in a window of window_width x window_height, origin top left (qemu_console_get_scaling()). */
 void sdl2_picture_rectangle(struct sdl2_console *scon, int window_width, int window_height, SDL_Rect *rectangle);
+/* fvm3dx: draws the bars of fvm3dx View over a window whose picture is drawn and whose context is current. */
+void sdl2_view_draw(struct sdl2_console *scon, int window_width, int window_height);
+/* fvm3dx: whether the bars changed since the window was drawn. */
+bool sdl2_view_needs_draw(struct sdl2_console *scon);
 void sdl2_poll_events(struct sdl2_console *scon);
 void sdl2_clipboard_init(void);
 void sdl2_clipboard_update(void);

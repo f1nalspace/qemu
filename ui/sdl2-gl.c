@@ -200,6 +200,7 @@ static void sdl2_gl_render_surface(struct sdl2_console *scon)
         glClear(GL_COLOR_BUFFER_BIT);
         qemu_gl_run_texture_blit(scon->gls, flipped);
     }
+    sdl2_view_draw(scon, ww, wh);
     sdl2_gl_swap(scon);
 }
 
@@ -263,6 +264,10 @@ void sdl2_gl_refresh(DisplayChangeListener *dcl)
         sdl2_gl_render_surface(scon);
     }
     sdl2_poll_events(scon);
+    /* fvm3dx: the bars follow the pointer while the guest shows no new picture. */
+    if (scon->real_window && sdl2_view_needs_draw(scon)) {
+        sdl2_gl_redraw(scon);
+    }
 }
 
 void sdl2_gl_redraw(struct sdl2_console *scon)
@@ -412,6 +417,7 @@ void sdl2_gl_scanout_flush(DisplayChangeListener *dcl,
     egl_fb_blit(&scon->win_fb, &scon->guest_fb, !scon->y0_top);
     /* fvm3dx: what the console's holder draws over the picture, in the window's own pixels -- the fvm3dx Performance Monitor. */
     qemu_console_draw_overlay(scon->dcl.con, ww, wh, picture.x, picture.y, picture.w, picture.h);
+    sdl2_view_draw(scon, ww, wh);
 
     sdl2_gl_swap(scon);
 }
