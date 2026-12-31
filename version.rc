@@ -28,3 +28,6 @@ FILESUBTYPE VFT2_UNKNOWN
 }
 
 IDI_ICON1 ICON "pc-bios/qemu-nsis.ico"
+
+/* fvm3dx: UTF-8 as the code page of the program, so a path with letters such as an umlaut opens (24 is RT_MANIFEST). */
+1 24 "fvm3dx-utf8.manifest"
