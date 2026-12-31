@@ -27,6 +27,9 @@
 #include "system/dma.h"
 #include "qom/object.h"
 #include "qemu/error-report.h"
+#include "qemu/timer.h"
+#include "qemu/host-utils.h"
+#include "trace.h"
 #include "ac97.h"
 
 #define SOFT_VOLUME
@@ -86,6 +89,21 @@
 #define BD_IOC (1 << 31)
 #define BD_BUP (1 << 30)
 
+/*
+ * fvm3dx, steady-dma: playback takes from the guest's DMA ring at the pace of the clock, as a sound card does, not whenever the backend has
+ * fetched a period (PipeWire takes 256 frames at once, the guest saw its hardware jump by 5.33 ms and Windows XP's KMixer kept 10 ms more
+ * ahead, too much for a software mixer with a short ring such as FMOD 3 in Tomb Raider Anniversary: it clicked).
+ * The backend's free space tells how much sound waits in it. At the start only a little is taken at once -- KMixer holds two 10 ms
+ * buffers ahead, and a start that takes more than those counts as a starvation after which it holds a third for good -- and a slow
+ * correction then brings the fill up to the target and keeps it there against the drift between the clock and the sound card.
+ */
+#define BYTES_PER_PLAYBACK_FRAME 4
+#define STEADY_TARGET_NUMERATOR 3
+#define STEADY_TARGET_DENOMINATOR 4
+#define STEADY_TOLERANCE_DENOMINATOR 8
+#define STEADY_PREFILL_MAXIMUM_NS (10 * SCALE_MS)
+#define STEADY_CORRECTION_NS (100 * SCALE_US)
+
 #define TYPE_AC97 "AC97"
 OBJECT_DECLARE_SIMPLE_TYPE(AC97LinkState, AC97)
 
@@ -135,6 +153,14 @@ struct AC97LinkState {
     int bup_flag;
     MemoryRegion io_nam;
     MemoryRegion io_nabm;
+    /* steady-dma: the playback pace, reset whenever the voice starts or changes its rate */
+    bool steady_dma;
+    bool steady_started;
+    uint32_t playback_bytes_per_second;
+    int64_t steady_start_ns;
+    int64_t steady_prefill_bytes;
+    int64_t steady_delivered_bytes;
+    int64_t steady_capacity_bytes;
 };
 
 enum {
@@ -250,6 +276,7 @@ static void voice_set_active(AC97LinkState *s, int bm_index, int on)
         break;
 
     case PO_INDEX:
+        s->steady_started = false;
         audio_be_set_active_out(s->audio_be, s->voice_po, on);
         break;
 
@@ -338,6 +365,9 @@ static void open_voice(AC97LinkState *s, int index, int freq)
                 po_callback,
                 &as
                 );
+            s->playback_bytes_per_second = freq * BYTES_PER_PLAYBACK_FRAME;
+            s->steady_started = false;
+            s->steady_capacity_bytes = 0;
             break;
 
         case MC_INDEX:
@@ -1087,9 +1117,64 @@ static void mc_callback(void *opaque, int avail)
     transfer_audio(opaque, MC_INDEX, avail);
 }
 
+/*
+ * How much playback may take from the guest now: what the clock says has played since the start, plus the fill at the start, minus what was
+ * taken -- never more than the backend has room for. What could not be taken is not owed later, so a pause of the guest or a full backend
+ * never turns into a burst.
+ */
+static int steady_playback_allowance(AC97LinkState *s, int free)
+{
+    int64_t now_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    int64_t queued_bytes;
+    int64_t target_bytes;
+    int64_t tolerance_bytes;
+    int64_t elapsed_ns;
+    int64_t played_bytes;
+    int64_t due_bytes;
+    int64_t allowed_bytes;
+    int64_t prefill_maximum_bytes;
+
+    if (free > s->steady_capacity_bytes) {
+        s->steady_capacity_bytes = free;
+    }
+    queued_bytes = s->steady_capacity_bytes - free;
+    target_bytes = s->steady_capacity_bytes * STEADY_TARGET_NUMERATOR / STEADY_TARGET_DENOMINATOR;
+    tolerance_bytes = s->steady_capacity_bytes / STEADY_TOLERANCE_DENOMINATOR;
+
+    if (!s->steady_started) {
+        s->steady_started = true;
+        s->steady_start_ns = now_ns;
+        s->steady_delivered_bytes = 0;
+        prefill_maximum_bytes = muldiv64(STEADY_PREFILL_MAXIMUM_NS, s->playback_bytes_per_second, NANOSECONDS_PER_SECOND);
+        s->steady_prefill_bytes = MIN(MAX(target_bytes - queued_bytes, 0), prefill_maximum_bytes);
+    } else if (queued_bytes < target_bytes - tolerance_bytes) {
+        s->steady_start_ns -= STEADY_CORRECTION_NS;
+    } else if (queued_bytes > target_bytes + tolerance_bytes) {
+        s->steady_start_ns += STEADY_CORRECTION_NS;
+    }
+
+    elapsed_ns = MAX(now_ns - s->steady_start_ns, 0);
+    played_bytes = muldiv64(elapsed_ns, s->playback_bytes_per_second, NANOSECONDS_PER_SECOND);
+    due_bytes = played_bytes + s->steady_prefill_bytes - s->steady_delivered_bytes;
+    due_bytes = MAX(due_bytes, 0) & ~(int64_t)(BYTES_PER_PLAYBACK_FRAME - 1);
+    allowed_bytes = MIN(due_bytes, free);
+    s->steady_delivered_bytes += due_bytes;
+
+    trace_ac97_steady_playback(free, queued_bytes, target_bytes, allowed_bytes);
+    return allowed_bytes;
+}
+
 static void po_callback(void *opaque, int free)
 {
-    transfer_audio(opaque, PO_INDEX, free);
+    AC97LinkState *s = opaque;
+    int allowed;
+
+    if (!s->steady_dma) {
+        transfer_audio(s, PO_INDEX, free);
+        return;
+    }
+    allowed = steady_playback_allowance(s, free);
+    transfer_audio(s, PO_INDEX, allowed);
 }
 
 static const VMStateDescription vmstate_ac97_bm_regs = {
@@ -1308,6 +1393,7 @@ static void ac97_exit(PCIDevice *dev)
 
 static const Property ac97_properties[] = {
     DEFINE_AUDIO_PROPERTIES(AC97LinkState, audio_be),
+    DEFINE_PROP_BOOL("steady-dma", AC97LinkState, steady_dma, true),
 };
 
 static void ac97_class_init(ObjectClass *klass, const void *data)
