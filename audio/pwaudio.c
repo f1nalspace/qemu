@@ -60,6 +60,10 @@ typedef struct PWVoice {
 
     pwvolume volume;
     bool muted;
+
+    /* fvm3dx: playback only -- the guest stopped, and the stream plays out before it pauses (qpw_enable_out). */
+    bool draining;
+    bool drain_requested;
 } PWVoice;
 
 typedef struct PWVoiceOut {
@@ -95,6 +99,19 @@ playback_on_process(void *data)
     int32_t avail;
 
     assert(v->stream);
+
+    /* fvm3dx: the guest stopped and the ring has played out; PipeWire plays what it still holds and then reports it drained (playback_on_drained). */
+    if (qatomic_read(&v->draining)) {
+        avail = spa_ringbuffer_get_read_index(&v->ring, &index);
+        if (avail <= 0) {
+            if (!qatomic_read(&v->drain_requested)) {
+                qatomic_set(&v->drain_requested, true);
+                trace_pw_out_drain();
+                pw_stream_flush(v->stream, true);
+            }
+            return;
+        }
+    }
 
     /* obtain a buffer to read from */
     b = pw_stream_dequeue_buffer(v->stream);
@@ -198,6 +215,33 @@ capture_on_process(void *data)
     pw_stream_queue_buffer(v->stream, b);
 }
 
+/* fvm3dx: PipeWire has played all of it. Pause, unless the guest started a new sound meanwhile or the ring holds more. */
+static void
+playback_on_drained(void *data)
+{
+    PWVoice *v = data;
+    uint32_t index;
+    int32_t filled;
+    bool stopping;
+
+    /* A late report of a drain already handled. */
+    if (!qatomic_read(&v->drain_requested)) {
+        return;
+    }
+    qatomic_set(&v->drain_requested, false);
+
+    filled = spa_ringbuffer_get_read_index(&v->ring, &index);
+    stopping = qatomic_read(&v->draining) && filled <= 0;
+    trace_pw_out_drained(filled, stopping);
+    if (stopping) {
+        qatomic_set(&v->draining, false);
+        pw_stream_set_active(v->stream, false);
+    } else {
+        /* Activating the stream again ends the drain, and PipeWire calls playback_on_process again. */
+        pw_stream_set_active(v->stream, true);
+    }
+}
+
 static void
 on_stream_state_changed(void *data, enum pw_stream_state old,
                         enum pw_stream_state state, const char *error)
@@ -219,7 +263,8 @@ static const struct pw_stream_events playback_stream_events = {
     PW_VERSION_STREAM_EVENTS,
     .destroy = stream_destroy,
     .state_changed = on_stream_state_changed,
-    .process = playback_on_process
+    .process = playback_on_process,
+    .drained = playback_on_drained
 };
 
 static size_t
@@ -641,10 +686,30 @@ qpw_voice_set_enabled(AudioPw *c, PWVoice *v, bool enable)
     pw_thread_loop_unlock(c->thread_loop);
 }
 
+/*
+ * fvm3dx: when the guest stops its output, the ring still holds up to out.latency of the sound's end, which the guest counts as played.
+ * Pausing the stream at once kept it there, and it played in front of the next sound -- a click, a game's start, Windows' shutdown sound.
+ * So the stream stays active until the ring and PipeWire's own queue have played out, and pauses only then (playback_on_drained).
+ */
 static void
 qpw_enable_out(HWVoiceOut *hw, bool enable)
 {
-    qpw_voice_set_enabled(AUDIO_PW(hw->s), &PW_VOICE_OUT(hw)->v, enable);
+    AudioPw *c = AUDIO_PW(hw->s);
+    PWVoiceOut *pw = (PWVoiceOut *) hw;
+    PWVoice *v = &pw->v;
+    uint32_t index;
+    int32_t filled;
+
+    pw_thread_loop_lock(c->thread_loop);
+    if (enable) {
+        qatomic_set(&v->draining, false);
+        pw_stream_set_active(v->stream, true);
+    } else {
+        filled = spa_ringbuffer_get_read_index(&v->ring, &index);
+        trace_pw_out_stop(filled);
+        qatomic_set(&v->draining, true);
+    }
+    pw_thread_loop_unlock(c->thread_loop);
 }
 
 static void
