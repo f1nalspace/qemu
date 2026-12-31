@@ -113,7 +113,8 @@ static int linearize(CPUState *cpu,
         limit = x86_segment_limit(&desc);
 
         if (segment_expands_down(desc)) {
-            if (logical_addr_32b >= limit) {
+            /* fvm3dx: the valid offsets of such a segment lie above its limit. Windows 98 gives its programs one for their data. */
+            if (logical_addr_32b <= limit) {
                 error_report("Address exceeds limit (expands down)");
                 return -1;
             }
