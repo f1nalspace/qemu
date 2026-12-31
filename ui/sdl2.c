@@ -33,6 +33,7 @@
 #include "system/runstate-action.h"
 #include "system/system.h"
 #include "qemu/log.h"
+#include "qemu/error-report.h"
 #include "qemu-main.h"
 
 #ifdef CONFIG_X11
@@ -190,6 +191,268 @@ static struct sdl2_console *get_scon_from_window(uint32_t window_id)
     return NULL;
 }
 
+/*
+ * fvm3dx: where QEMU's window stands and how large it gets.
+ * FVM3DX_WINDOW_LIMIT=<10-100> makes the window, its frame included, at most that percentage of its monitor's usable area on each side, 75 without the variable; the usable area is the desktop without its panels.
+ * A guest mode larger than that shrinks the window by one factor on both sides, and the picture scales into it (sdl2_picture_rectangle(), in 2D SDL_RenderSetLogicalSize()); a mode that fits keeps QEMU's own size, the guest's, Ctrl+Alt+0 included.
+ * FVM3DX_WINDOW_POSITION=center, the default, puts the window in the middle of its monitor's usable area whenever QEMU gives it a size and when it leaves full screen.
+ * FVM3DX_WINDOW_POSITION=wm leaves the place to SDL and the window manager and only moves a window back onto its monitor where it sticks out over the edge.
+ * FVM3DX_MONITOR=<output>, such as DP-1, makes the window and the full screen appear on that monitor; without it SDL and the window manager pick one.
+ * A size or place dragged by hand stays until QEMU sizes the window again; full screen and a maximized window are left alone.
+ */
+
+#define SDL2_WINDOW_DISPLAY_UNCHOSEN (-1)
+
+static const int window_limit_default_percent = 75;
+static const int window_limit_lowest_percent = 10;
+static const int window_limit_highest_percent = 100;
+static const char window_position_center[] = "center";
+static const char window_position_window_manager[] = "wm";
+
+/* The frame the window manager draws around the window's inside. */
+typedef struct Sdl2WindowFrame {
+    int top;
+    int left;
+    int bottom;
+    int right;
+} Sdl2WindowFrame;
+
+/* Where the inside of a window may stand on a display, its frame around it, and the largest inside the limit allows there. */
+typedef struct Sdl2WindowSpace {
+    SDL_Rect area;
+    int largest_width;
+    int largest_height;
+} Sdl2WindowSpace;
+
+/* FVM3DX_WINDOW_LIMIT: the percentage of its monitor's usable area the window may cover on each side. */
+static int sdl2_window_limit_percent(void)
+{
+    static bool looked_up;
+    static int limit_percent;
+
+    if (looked_up) {
+        return limit_percent;
+    }
+    looked_up = true;
+    limit_percent = window_limit_default_percent;
+    const char *value = getenv("FVM3DX_WINDOW_LIMIT");
+    if (!value || !*value) {
+        return limit_percent;
+    }
+    const int decimal_base = 10;
+    int parsed_percent = 0;
+    int parse_result = qemu_strtoi(value, NULL, decimal_base, &parsed_percent);
+    bool in_range = parsed_percent >= window_limit_lowest_percent && parsed_percent <= window_limit_highest_percent;
+    if (parse_result != 0 || !in_range) {
+        warn_report("fvm3dx: FVM3DX_WINDOW_LIMIT=%s is no percentage from %d to %d, the window may cover %d %% of its monitor", value, window_limit_lowest_percent, window_limit_highest_percent, limit_percent);
+        return limit_percent;
+    }
+    limit_percent = parsed_percent;
+    return limit_percent;
+}
+
+/* FVM3DX_WINDOW_POSITION: true where QEMU puts the window in the middle of its monitor, false where SDL and the window manager place it. */
+static bool sdl2_window_centered(void)
+{
+    static bool looked_up;
+    static bool centered;
+
+    if (looked_up) {
+        return centered;
+    }
+    looked_up = true;
+    centered = true;
+    const char *value = getenv("FVM3DX_WINDOW_POSITION");
+    if (!value || !*value || strcmp(value, window_position_center) == 0) {
+        return centered;
+    }
+    if (strcmp(value, window_position_window_manager) == 0) {
+        centered = false;
+        return centered;
+    }
+    warn_report("fvm3dx: FVM3DX_WINDOW_POSITION=%s is neither %s nor %s, the window is centered", value, window_position_center, window_position_window_manager);
+    return centered;
+}
+
+/* FVM3DX_MONITOR: the SDL display the window appears on, SDL2_WINDOW_DISPLAY_UNCHOSEN where SDL and the window manager pick one. */
+static int sdl2_window_chosen_display(void)
+{
+    static bool looked_up;
+    static int chosen_display;
+
+    if (looked_up) {
+        return chosen_display;
+    }
+    looked_up = true;
+    chosen_display = SDL2_WINDOW_DISPLAY_UNCHOSEN;
+    const char *output = getenv("FVM3DX_MONITOR");
+    if (!output || !*output) {
+        return chosen_display;
+    }
+    /* SDL names a display by its output and its size, such as DP-1 27". */
+    const char output_name_end = ' ';
+    size_t output_length = strlen(output);
+    int display_count = SDL_GetNumVideoDisplays();
+    for (int display_index = 0; display_index < display_count; display_index++) {
+        const char *display_name = SDL_GetDisplayName(display_index);
+        if (!display_name) {
+            continue;
+        }
+        bool same_start = strncmp(display_name, output, output_length) == 0;
+        if (!same_start) {
+            continue;
+        }
+        char after_output = display_name[output_length];
+        bool same_output = after_output == '\0' || after_output == output_name_end;
+        if (same_output) {
+            chosen_display = display_index;
+            return chosen_display;
+        }
+    }
+    warn_report("fvm3dx: FVM3DX_MONITOR=%s names no monitor SDL knows, SDL and the window manager pick one", output);
+    return chosen_display;
+}
+
+/* The space a window's inside has in a display's usable area, its frame around it; false if SDL knows no such display. */
+static bool sdl2_display_window_space(int display_index, const Sdl2WindowFrame *frame, Sdl2WindowSpace *space)
+{
+    SDL_Rect usable;
+    if (display_index < 0) {
+        return false;
+    }
+    int usable_result = SDL_GetDisplayUsableBounds(display_index, &usable);
+    if (usable_result != 0) {
+        return false;
+    }
+    int frame_width = frame->left + frame->right;
+    int frame_height = frame->top + frame->bottom;
+    space->area.x = usable.x + frame->left;
+    space->area.y = usable.y + frame->top;
+    space->area.w = usable.w - frame_width;
+    space->area.h = usable.h - frame_height;
+    const int whole_percent = 100;
+    int limit_percent = sdl2_window_limit_percent();
+    int limited_outer_width = usable.w * limit_percent / whole_percent;
+    int limited_outer_height = usable.h * limit_percent / whole_percent;
+    space->largest_width = limited_outer_width - frame_width;
+    space->largest_height = limited_outer_height - frame_height;
+    bool has_room = space->area.w > 0 && space->area.h > 0 && space->largest_width > 0 && space->largest_height > 0;
+    return has_room;
+}
+
+/* The space of the monitor the window stands on, with the frame the window manager has drawn around it; false if SDL cannot tell. */
+static bool sdl2_window_space(SDL_Window *window, Sdl2WindowSpace *space)
+{
+    /* Where SDL cannot tell the frame -- no window manager, full screen --, it reports none. */
+    Sdl2WindowFrame frame = { 0 };
+    SDL_GetWindowBordersSize(window, &frame.top, &frame.left, &frame.bottom, &frame.right);
+    int display_index = SDL_GetWindowDisplayIndex(window);
+    bool space_known = sdl2_display_window_space(display_index, &frame, space);
+    return space_known;
+}
+
+/* The picture's size where it fits into the limit, else the largest size of the picture's shape that does. */
+static void sdl2_window_size_within(const Sdl2WindowSpace *space, int picture_width, int picture_height, int *window_width, int *window_height)
+{
+    *window_width = picture_width;
+    *window_height = picture_height;
+    bool sized = picture_width > 0 && picture_height > 0;
+    bool fits = picture_width <= space->largest_width && picture_height <= space->largest_height;
+    if (!sized || fits) {
+        return;
+    }
+    /* One factor for both sides, the smaller of the two the limit allows; the fractions are compared crosswise. */
+    int64_t width_allows = (int64_t)space->largest_width * picture_height;
+    int64_t height_allows = (int64_t)space->largest_height * picture_width;
+    if (width_allows <= height_allows) {
+        *window_width = space->largest_width;
+        *window_height = (int64_t)picture_height * space->largest_width / picture_width;
+    } else {
+        *window_width = (int64_t)picture_width * space->largest_height / picture_height;
+        *window_height = space->largest_height;
+    }
+    const int smallest_side = 1;
+    *window_width = MAX(*window_width, smallest_side);
+    *window_height = MAX(*window_height, smallest_side);
+}
+
+/* Puts a window of this size in the middle of the space, or, where the window manager places it, moves it back onto the space where it sticks out. */
+static void sdl2_window_place(SDL_Window *window, const Sdl2WindowSpace *space, int window_width, int window_height)
+{
+    int window_x = 0;
+    int window_y = 0;
+    SDL_GetWindowPosition(window, &window_x, &window_y);
+    int placed_x = 0;
+    int placed_y = 0;
+    bool centered = sdl2_window_centered();
+    if (centered) {
+        const int halves = 2;
+        placed_x = space->area.x + (space->area.w - window_width) / halves;
+        placed_y = space->area.y + (space->area.h - window_height) / halves;
+    } else {
+        int rightmost_x = space->area.x + space->area.w - window_width;
+        int lowest_y = space->area.y + space->area.h - window_height;
+        placed_x = MAX(MIN(window_x, rightmost_x), space->area.x);
+        placed_y = MAX(MIN(window_y, lowest_y), space->area.y);
+    }
+    bool moved = placed_x != window_x || placed_y != window_y;
+    if (moved) {
+        SDL_SetWindowPosition(window, placed_x, placed_y);
+    }
+}
+
+/* Gives the window the picture's size, no larger than the limit on the monitor it stands on, and places it there. */
+static void sdl2_window_fit_display(struct sdl2_console *scon, int picture_width, int picture_height)
+{
+    SDL_Window *window = scon->real_window;
+    Sdl2WindowSpace space;
+    bool space_known = sdl2_window_space(window, &space);
+    if (!space_known) {
+        SDL_SetWindowSize(window, picture_width, picture_height);
+        return;
+    }
+    int window_width = 0;
+    int window_height = 0;
+    sdl2_window_size_within(&space, picture_width, picture_height, &window_width, &window_height);
+    SDL_SetWindowSize(window, window_width, window_height);
+
+    /* SDL and the window manager place a full screen or maximized window themselves; the size above is the one it comes back to. */
+    Uint32 window_flags = SDL_GetWindowFlags(window);
+    const Uint32 placed_elsewhere = SDL_WINDOW_FULLSCREEN | SDL_WINDOW_MAXIMIZED;
+    if (gui_fullscreen || (window_flags & placed_elsewhere) != 0) {
+        return;
+    }
+    sdl2_window_place(window, &space, window_width, window_height);
+}
+
+/*
+ * Puts a window that has just left full screen in the middle of its monitor, at the size it came back with; where the window manager places it, nothing.
+ * Right after SDL_SetWindowFullscreen() SDL knows the window's size and frame, and a place set then holds.
+ * Without it KWin moved a window that had grown in full screen into the monitor's corner.
+ */
+static void sdl2_window_place_after_full_screen(struct sdl2_console *scon)
+{
+    bool centered = sdl2_window_centered();
+    if (!centered) {
+        return;
+    }
+    SDL_Window *window = scon->real_window;
+    Uint32 window_flags = SDL_GetWindowFlags(window);
+    const Uint32 placed_elsewhere = SDL_WINDOW_FULLSCREEN | SDL_WINDOW_MAXIMIZED;
+    if ((window_flags & placed_elsewhere) != 0) {
+        return;
+    }
+    Sdl2WindowSpace space;
+    bool space_known = sdl2_window_space(window, &space);
+    if (!space_known) {
+        return;
+    }
+    int window_width = 0;
+    int window_height = 0;
+    SDL_GetWindowSize(window, &window_width, &window_height);
+    sdl2_window_place(window, &space, window_width, window_height);
+}
+
 void sdl2_window_create(struct sdl2_console *scon)
 {
     int flags = 0;
@@ -213,11 +476,33 @@ void sdl2_window_create(struct sdl2_console *scon)
     }
 #endif
 
-    scon->real_window = SDL_CreateWindow("", SDL_WINDOWPOS_UNDEFINED,
-                                         SDL_WINDOWPOS_UNDEFINED,
-                                         surface_width(scon->surface),
-                                         surface_height(scon->surface),
-                                         flags);
+    /*
+     * fvm3dx: on the chosen monitor, no larger than the limit (sdl2_window_fit_display()).
+     * Before the window exists its frame is unknown, and without a chosen monitor so is its monitor, taken as the first; the fit below takes both as they turned out.
+     */
+    int picture_width = surface_width(scon->surface);
+    int picture_height = surface_height(scon->surface);
+    int window_width = picture_width;
+    int window_height = picture_height;
+    int chosen_display = sdl2_window_chosen_display();
+    bool display_chosen = chosen_display != SDL2_WINDOW_DISPLAY_UNCHOSEN;
+    const int first_display = 0;
+    int expected_display = display_chosen ? chosen_display : first_display;
+    const Sdl2WindowFrame frame_unknown = { 0 };
+    Sdl2WindowSpace expected_space;
+    bool expected_space_known = sdl2_display_window_space(expected_display, &frame_unknown, &expected_space);
+    if (expected_space_known) {
+        sdl2_window_size_within(&expected_space, picture_width, picture_height, &window_width, &window_height);
+    }
+    int window_position = SDL_WINDOWPOS_UNDEFINED;
+    bool centered = sdl2_window_centered();
+    if (display_chosen && centered) {
+        window_position = SDL_WINDOWPOS_CENTERED_DISPLAY(chosen_display);
+    } else if (display_chosen) {
+        window_position = SDL_WINDOWPOS_UNDEFINED_DISPLAY(chosen_display);
+    }
+    scon->real_window = SDL_CreateWindow("", window_position, window_position, window_width, window_height, flags);
+    sdl2_window_fit_display(scon, picture_width, picture_height);
     if (scon->opengl) {
         const char *driver = "opengl";
 
@@ -268,9 +553,10 @@ void sdl2_window_resize(struct sdl2_console *scon)
         return;
     }
 
-    SDL_SetWindowSize(scon->real_window,
-                      surface_width(scon->surface),
-                      surface_height(scon->surface));
+    /* fvm3dx: no larger than the limit, and placed (sdl2_window_fit_display()). */
+    int picture_width = surface_width(scon->surface);
+    int picture_height = surface_height(scon->surface);
+    sdl2_window_fit_display(scon, picture_width, picture_height);
 }
 
 /*
@@ -603,6 +889,8 @@ static void toggle_full_screen(struct sdl2_console *scon)
             sdl_grab_end(scon);
         }
         SDL_SetWindowFullscreen(scon->real_window, 0);
+        /* fvm3dx: back in the middle of its monitor (sdl2_window_place_after_full_screen()). */
+        sdl2_window_place_after_full_screen(scon);
     }
     grab_resync(scon);
     sdl2_redraw(scon);
