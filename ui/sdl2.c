@@ -86,6 +86,34 @@ static bool relative_mouse_mode_applies(struct sdl2_console *scon)
     return applies;
 }
 
+/*
+ * fvm3dx: FVM3DX_WINDOW_CLOSE=powerdown makes the close button of a graphic console's window the guest's power button: an ACPI power down,
+ * on which Windows shuts down as on a real machine, instead of switching the guest off at once. A guest closed by accident that way lost its
+ * disks' clean state. Without the variable the button does what QEMU does; window-close=off still turns it off.
+ */
+static const char window_close_powerdown[] = "powerdown";
+
+static int window_close_powers_down(void)
+{
+    static int wanted = -1;
+
+    if (wanted < 0) {
+        const char *value = getenv("FVM3DX_WINDOW_CLOSE");
+        wanted = (value && strcmp(value, window_close_powerdown) == 0) ? 1 : 0;
+    }
+    return wanted;
+}
+
+static void window_close_request(void)
+{
+    if (window_close_powers_down()) {
+        qemu_system_powerdown_request();
+        return;
+    }
+    shutdown_action = SHUTDOWN_ACTION_POWEROFF;
+    qemu_system_shutdown_request(SHUTDOWN_CAUSE_HOST_UI);
+}
+
 /* Set when the pointer left the window although we hold it, cleared when it comes back. */
 static int grab_escaped;
 
@@ -955,8 +983,7 @@ static void handle_windowevent(SDL_Event *ev)
                 allow_close = false;
             }
             if (allow_close) {
-                shutdown_action = SHUTDOWN_ACTION_POWEROFF;
-                qemu_system_shutdown_request(SHUTDOWN_CAUSE_HOST_UI);
+                window_close_request();
             }
         } else {
             SDL_HideWindow(scon->real_window);
@@ -1009,8 +1036,7 @@ void sdl2_poll_events(struct sdl2_console *scon)
                 allow_close = false;
             }
             if (allow_close) {
-                shutdown_action = SHUTDOWN_ACTION_POWEROFF;
-                qemu_system_shutdown_request(SHUTDOWN_CAUSE_HOST_UI);
+                window_close_request();
             }
             break;
         case SDL_MOUSEMOTION:
