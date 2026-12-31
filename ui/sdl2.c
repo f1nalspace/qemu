@@ -53,6 +53,79 @@ static int gui_grab_code = KMOD_LALT | KMOD_LCTRL;
 static SDL_Cursor *sdl_cursor_normal;
 static SDL_Cursor *sdl_cursor_hidden;
 static int absolute_enabled;
+
+/*
+ * fvm3dx: keeping the pointer in the window. QEMU's own gui_grab and the grab SDL really holds drift apart -- on a focus change, when the window
+ * is hidden and shown again, on a resize -- and SDL keeps reporting the grab as held while the pointer walks out of the window. A guest with a
+ * relative PS/2 mouse then loses the mouse at a game's start or its change of resolution, until a click or Ctrl+Alt+G.
+ *
+ * So the grab is put into force again whenever an event may have disturbed it, and the pointer is warped back to the middle of the window once it
+ * leaves the middle half, the motion of that warp swallowed. On top of that the grab uses SDL's relative mouse mode, which delivers the mouse's raw
+ * counts, unaccelerated -- what a game under real Windows gets. FVM3DX_RELATIVE_MOUSE=0 leaves relative mode off: the guest then gets the pointer
+ * motion of the host desktop, with its acceleration, held in the window by the warps alone.
+ */
+/* The SDL3 name of the hint; behind sdl2-compat it reaches SDL3 unchanged. Without it SDL3 emulates our warps with relative mode of its own. */
+#ifndef SDL_HINT_MOUSE_EMULATE_WARP_WITH_RELATIVE
+#define SDL_HINT_MOUSE_EMULATE_WARP_WITH_RELATIVE "SDL_MOUSE_EMULATE_WARP_WITH_RELATIVE"
+#endif
+
+static int relative_mouse_mode_wanted(void)
+{
+    static int wanted = -1;
+
+    if (wanted < 0) {
+        const char *value = getenv("FVM3DX_RELATIVE_MOUSE");
+        wanted = (value && *value == '0') ? 0 : 1;
+    }
+    return wanted;
+}
+
+static bool relative_mouse_mode_applies(struct sdl2_console *scon)
+{
+    bool applies = relative_mouse_mode_wanted() && !qemu_input_is_absolute(scon->dcl.con) && !absolute_enabled;
+    return applies;
+}
+
+/* Set when the pointer left the window although we hold it, cleared when it comes back. */
+static int grab_escaped;
+
+/* The grab QEMU gave up when the window lost the focus, to be taken again when the focus comes back -- a game that changes its resolution makes
+ * the window lose and regain the focus. */
+static int grab_before_focus_loss;
+
+/* Puts a grab that QEMU holds into force again: switching it off and on is what Ctrl+Alt+G does by hand, and the only thing that works after SDL
+ * dropped it unnoticed. Relative mode belongs to the window with keyboard focus. */
+static void grab_reassert(struct sdl2_console *scon)
+{
+    if (!gui_grab || scon == NULL || scon->real_window == NULL) {
+        return;
+    }
+    SDL_SetRelativeMouseMode(SDL_FALSE);
+    SDL_SetWindowGrab(scon->real_window, SDL_FALSE);
+    SDL_SetWindowGrab(scon->real_window, SDL_TRUE);
+    if (relative_mouse_mode_applies(scon)) {
+        SDL_SetRelativeMouseMode(SDL_TRUE);
+    }
+}
+
+/* Makes SDL's grab and relative mode agree with gui_grab; idempotent, so every event that could have disturbed them may call it. Relative mode
+ * left on without a grab looks like a hung pointer. */
+static void grab_resync(struct sdl2_console *scon)
+{
+    if (scon == NULL || scon->real_window == NULL) {
+        return;
+    }
+    SDL_bool sdl_holds = SDL_GetWindowGrab(scon->real_window);
+    if (gui_grab && !sdl_holds) {
+        SDL_SetWindowGrab(scon->real_window, SDL_TRUE);
+    } else if (!gui_grab && sdl_holds) {
+        SDL_SetWindowGrab(scon->real_window, SDL_FALSE);
+    }
+    SDL_bool relative_is_on = SDL_GetRelativeMouseMode();
+    if (!gui_grab && relative_is_on) {
+        SDL_SetRelativeMouseMode(SDL_FALSE);
+    }
+}
 static bool guest_cursor;
 static int guest_x, guest_y;
 static SDL_Cursor *guest_sprite;
@@ -392,12 +465,18 @@ static void sdl_grab_start(struct sdl2_console *scon)
         sdl_hide_cursor(scon);
     }
     SDL_SetWindowGrab(scon->real_window, SDL_TRUE);
+    if (relative_mouse_mode_applies(scon)) {
+        SDL_SetRelativeMouseMode(SDL_TRUE);
+    }
     gui_grab = 1;
     sdl_update_caption(scon);
 }
 
 static void sdl_grab_end(struct sdl2_console *scon)
 {
+    if (relative_mouse_mode_wanted()) {
+        SDL_SetRelativeMouseMode(SDL_FALSE);
+    }
     SDL_SetWindowGrab(scon->real_window, SDL_FALSE);
     gui_grab = 0;
     sdl_show_cursor(scon);
@@ -432,21 +511,35 @@ static void sdl_mouse_mode_change(Notifier *notify, void *data)
     }
 }
 
+/* fvm3dx: the buttons the guest believes are held live out here, so that sdl_release_guest_input() can let go of them. */
+static uint32_t mouse_button_map[INPUT_BUTTON__MAX] = {
+    [INPUT_BUTTON_LEFT]       = SDL_BUTTON(SDL_BUTTON_LEFT),
+    [INPUT_BUTTON_MIDDLE]     = SDL_BUTTON(SDL_BUTTON_MIDDLE),
+    [INPUT_BUTTON_RIGHT]      = SDL_BUTTON(SDL_BUTTON_RIGHT),
+    [INPUT_BUTTON_SIDE]       = SDL_BUTTON(SDL_BUTTON_X1),
+    [INPUT_BUTTON_EXTRA]      = SDL_BUTTON(SDL_BUTTON_X2)
+};
+static uint32_t mouse_button_state;
+
+/* fvm3dx: a key or button let go after the window lost the focus is released where the guest never hears of it, and the guest holds it for good.
+ * So everything held is let go when the focus goes, the way the GTK front end does it. */
+static void sdl_release_guest_input(struct sdl2_console *scon)
+{
+    qkbd_state_lift_all_keys(scon->kbd);
+    if (mouse_button_state != 0) {
+        const uint32_t no_buttons = 0;
+        qemu_input_update_buttons(scon->dcl.con, mouse_button_map, mouse_button_state, no_buttons);
+        qemu_input_event_sync();
+        mouse_button_state = no_buttons;
+    }
+}
+
 static void sdl_send_mouse_event(struct sdl2_console *scon, int dx, int dy,
                                  int x, int y, int state)
 {
-    static uint32_t bmap[INPUT_BUTTON__MAX] = {
-        [INPUT_BUTTON_LEFT]       = SDL_BUTTON(SDL_BUTTON_LEFT),
-        [INPUT_BUTTON_MIDDLE]     = SDL_BUTTON(SDL_BUTTON_MIDDLE),
-        [INPUT_BUTTON_RIGHT]      = SDL_BUTTON(SDL_BUTTON_RIGHT),
-        [INPUT_BUTTON_SIDE]       = SDL_BUTTON(SDL_BUTTON_X1),
-        [INPUT_BUTTON_EXTRA]      = SDL_BUTTON(SDL_BUTTON_X2)
-    };
-    static uint32_t prev_state;
-
-    if (prev_state != state) {
-        qemu_input_update_buttons(scon->dcl.con, bmap, prev_state, state);
-        prev_state = state;
+    if (mouse_button_state != state) {
+        qemu_input_update_buttons(scon->dcl.con, mouse_button_map, mouse_button_state, state);
+        mouse_button_state = state;
     }
 
     if (qemu_input_is_absolute(scon->dcl.con)) {
@@ -483,6 +576,7 @@ static void toggle_full_screen(struct sdl2_console *scon)
         }
         SDL_SetWindowFullscreen(scon->real_window, 0);
     }
+    grab_resync(scon);
     sdl2_redraw(scon);
 }
 
@@ -627,13 +721,56 @@ static void handle_textinput(SDL_Event *ev)
     }
 }
 
+/* fvm3dx: the pointer is warped back to the middle once it leaves the middle half of the window, and the motion that warp makes is swallowed.
+ * Where relative mode works the pointer never leaves the middle, and this never warps. */
+static int warp_target_x = -1;
+static int warp_target_y = -1;
+
+static bool motion_is_our_own_warp(SDL_Event *ev)
+{
+    if (warp_target_x < 0 || ev->motion.x != warp_target_x || ev->motion.y != warp_target_y) {
+        return false;
+    }
+    warp_target_x = -1;
+    warp_target_y = -1;
+    return true;
+}
+
+static void keep_pointer_in_window(struct sdl2_console *scon, SDL_Event *ev)
+{
+    int window_width = 0;
+    int window_height = 0;
+
+    if (!gui_grab || qemu_input_is_absolute(scon->dcl.con) || absolute_enabled) {
+        return;
+    }
+    SDL_GetWindowSize(scon->real_window, &window_width, &window_height);
+    if (window_width <= 0 || window_height <= 0) {
+        return;
+    }
+    const int centre_x = window_width / 2;
+    const int centre_y = window_height / 2;
+    const int slack_x = window_width / 4;
+    const int slack_y = window_height / 4;
+    bool near_centre = abs(ev->motion.x - centre_x) < slack_x && abs(ev->motion.y - centre_y) < slack_y;
+    if (near_centre) {
+        return;
+    }
+    warp_target_x = centre_x;
+    warp_target_y = centre_y;
+    SDL_WarpMouseInWindow(scon->real_window, centre_x, centre_y);
+}
+
 static void handle_mousemotion(SDL_Event *ev)
 {
     int max_x, max_y;
     struct sdl2_console *scon = get_scon_from_window(ev->motion.windowID);
-    int scr_w, scr_h, surf_w, surf_h, x, y, dx, dy;
+    int scr_w, scr_h, x, y, dx, dy;
 
     if (!scon || !qemu_console_is_graphic(scon->dcl.con)) {
+        return;
+    }
+    if (motion_is_our_own_warp(ev)) {
         return;
     }
 
@@ -656,20 +793,23 @@ static void handle_mousemotion(SDL_Event *ev)
             sdl_grab_start(scon);
         }
     }
-    surf_w = surface_width(scon->surface);
-    surf_h = surface_height(scon->surface);
     /* fvm3dx: through the rectangle the picture is shown in, so the pointer lands where it is seen. */
     sdl2_window_point_to_surface(scon, ev->motion.x, ev->motion.y, &x, &y);
-    dx = (int64_t)ev->motion.xrel * surf_w / scr_w;
-    dy = (int64_t)ev->motion.yrel * surf_h / scr_h;
+    /* fvm3dx: only the absolute position belongs in guest surface coordinates. A relative device delivers counts; scaling them by surface over
+     * window divides every movement as soon as the window is larger than the guest surface, and the integer division swallows small ones whole --
+     * the pointer of a first-person game crawls. The buttons a motion carries are the ones the guest holds (SDL's may keep a lost release). */
+    dx = ev->motion.xrel;
+    dy = ev->motion.yrel;
     if (gui_grab || qemu_input_is_absolute(scon->dcl.con) || absolute_enabled) {
-        sdl_send_mouse_event(scon, dx, dy, x, y, ev->motion.state);
+        sdl_send_mouse_event(scon, dx, dy, x, y, mouse_button_state);
     }
+    keep_pointer_in_window(scon, ev);
 }
 
 static void handle_mousebutton(SDL_Event *ev)
 {
-    int buttonstate = SDL_GetMouseState(NULL, NULL);
+    /* fvm3dx: not SDL_GetMouseState(), which may still hold a button whose release was lost. */
+    int buttonstate = mouse_button_state;
     SDL_MouseButtonEvent *bev;
     struct sdl2_console *scon = get_scon_from_window(ev->button.windowID);
     int x, y;
@@ -688,6 +828,12 @@ static void handle_mousebutton(SDL_Event *ev)
             sdl_grab_start(scon);
         }
     } else {
+        /* fvm3dx: a click may take the grab again, but only after the pointer really got away: every reassertion moves the pointer, and a click
+         * whose pointer moves lands somewhere else. */
+        bool released_left = ev->type == SDL_MOUSEBUTTONUP && bev->button == SDL_BUTTON_LEFT;
+        if (released_left && gui_grab && grab_escaped && !qemu_input_is_absolute(scon->dcl.con)) {
+            grab_reassert(scon);
+        }
         if (ev->type == SDL_MOUSEBUTTONDOWN) {
             buttonstate |= SDL_BUTTON(bev->button);
         } else {
@@ -725,6 +871,21 @@ static void handle_mousewheel(SDL_Event *ev)
     qemu_input_event_sync();
 }
 
+/* fvm3dx: dead keys (^ and the accents of a German keyboard) never reach the guest while SDL text input is on -- the X input method takes them for a
+ * composition and SDL sends no key event. The guest takes scancodes only, so text input stays on for the text consoles alone, where the monitor
+ * and the serial console need it. SDL2 has one switch for all windows, and only the focused window gets keys, so it follows the focus. */
+static void sdl_text_input_for_console(struct sdl2_console *scon)
+{
+    const bool text_console = QEMU_IS_TEXT_CONSOLE(scon->dcl.con);
+    const bool text_input_active = SDL_IsTextInputActive();
+
+    if (text_console && !text_input_active) {
+        SDL_StartTextInput();
+    } else if (!text_console && text_input_active) {
+        SDL_StopTextInput();
+    }
+}
+
 static void handle_windowevent(SDL_Event *ev)
 {
     struct sdl2_console *scon = get_scon_from_window(ev->window.windowID);
@@ -743,17 +904,28 @@ static void handle_windowevent(SDL_Event *ev)
             };
             qemu_console_set_ui_info(scon->dcl.con, &info, true);
         }
+        grab_resync(scon);
         sdl2_redraw(scon);
         break;
     case SDL_WINDOWEVENT_EXPOSED:
         sdl2_redraw(scon);
         break;
     case SDL_WINDOWEVENT_FOCUS_GAINED:
+        sdl_text_input_for_console(scon);
+        if (grab_before_focus_loss) {
+            grab_before_focus_loss = 0;
+            sdl_grab_start(scon);
+        } else {
+            /* The grab survived the focus change on paper only. */
+            grab_reassert(scon);
+        }
         /* fall through */
     case SDL_WINDOWEVENT_ENTER:
+        grab_escaped = 0;
         if (!gui_grab && (qemu_input_is_absolute(scon->dcl.con) || absolute_enabled)) {
             absolute_mouse_grab(scon);
         }
+        grab_resync(scon);
         /* If a new console window opened using a hotkey receives the
          * focus, SDL sends another KEYDOWN event to the new window,
          * closing the console window immediately after.
@@ -764,7 +936,10 @@ static void handle_windowevent(SDL_Event *ev)
         scon->ignore_hotkeys = get_mod_state();
         break;
     case SDL_WINDOWEVENT_FOCUS_LOST:
+        sdl_release_guest_input(scon);
+        grab_resync(scon);
         if (gui_grab && !gui_fullscreen) {
+            grab_before_focus_loss = 1;
             sdl_grab_end(scon);
         }
         break;
@@ -788,8 +963,15 @@ static void handle_windowevent(SDL_Event *ev)
             scon->hidden = true;
         }
         break;
+    case SDL_WINDOWEVENT_LEAVE:
+        /* fvm3dx: the pointer walked out of a window we hold it in; whatever SDL reports, the grab is not in force. */
+        grab_escaped = gui_grab;
+        grab_reassert(scon);
+        break;
     case SDL_WINDOWEVENT_SHOWN:
         scon->hidden = false;
+        /* fvm3dx: a window hidden and shown again keeps the grab on paper and loses it in fact. */
+        grab_reassert(scon);
         break;
     case SDL_WINDOWEVENT_HIDDEN:
         scon->hidden = true;
@@ -1060,6 +1242,7 @@ static void sdl2_display_init(DisplayState *ds, DisplayOptions *o)
     SDL_SetHint(SDL_HINT_ALLOW_ALT_TAB_WHILE_GRABBED, "0");
 #endif
     SDL_SetHint(SDL_HINT_WINDOWS_NO_CLOSE_ON_ALT_F4, "1");
+    SDL_SetHint(SDL_HINT_MOUSE_EMULATE_WARP_WITH_RELATIVE, "0");
     sdl2_set_hint_x11_force_egl();
     SDL_EnableScreenSaver();
     memset(&info, 0, sizeof(info));
