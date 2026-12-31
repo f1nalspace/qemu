@@ -52,6 +52,17 @@ void os_setup_early_signal_handling(void)
     SetConsoleCtrlHandler(qemu_ctrl_handler, TRUE);
     timeGetDevCaps(&mm_tc, sizeof(mm_tc));
     timeBeginPeriod(mm_tc.wPeriodMin);
+    /*
+     * fvm3dx: Windows 11 takes the finer timer back from a process whose windows are hidden or covered, and QEMU's timers then only fire every
+     * 15.6 ms. This asks for it to stay; an older Windows knows no such wish and always keeps it.
+     */
+    PROCESS_POWER_THROTTLING_STATE throttling = {
+        .Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+        .ControlMask = 0x4, /* PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION */
+        .StateMask = 0,
+    };
+    SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling,
+                          &throttling, sizeof(throttling));
     atexit(os_undo_timer_resolution);
 }
 
