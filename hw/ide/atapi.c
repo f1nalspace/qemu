@@ -33,6 +33,9 @@
 
 #define ATAPI_SECTOR_BITS (2 + BDRV_SECTOR_BITS)
 #define ATAPI_SECTOR_SIZE (1 << ATAPI_SECTOR_BITS)
+/* READ TOC: the format in byte 2 (MMC) and in byte 9 (SFF-8020i) */
+#define READ_TOC_MMC_FORMAT_MASK 0x0f
+#define READ_TOC_SFF8020_FORMAT_SHIFT 6
 
 static void ide_atapi_cmd_read_dma_cb(void *opaque, int ret);
 
@@ -1103,7 +1106,14 @@ static void cmd_read_toc_pma_atip(IDEState *s, uint8_t* buf)
     uint64_t total_sectors = s->nb_sectors >> 2;
 
     max_len = lduw_be_p(buf + 7);
-    format = buf[9] >> 6;
+    /*
+     * MMC puts the format into byte 2, bits 0-3; SFF-8020i had it in byte 9,
+     * bits 6-7. Windows' IOCTL_CDROM_READ_TOC_EX sets byte 2 only.
+     */
+    format = buf[2] & READ_TOC_MMC_FORMAT_MASK;
+    if (format == 0) {
+        format = buf[9] >> READ_TOC_SFF8020_FORMAT_SHIFT;
+    }
     msf = (buf[1] >> 1) & 1;
     start_track = buf[6];
 
