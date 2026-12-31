@@ -106,9 +106,11 @@ static QTAILQ_HEAD(, SlirpState) slirp_stacks =
 static int slirp_hostfwd(SlirpState *s, const char *redir_str, Error **errp);
 static int slirp_guestfwd(SlirpState *s, const char *config_str, Error **errp);
 
-#if defined(CONFIG_SMBD_COMMAND)
+#if defined(CONFIG_SMBD_COMMAND) || defined(_WIN32)
 static int slirp_smb(SlirpState *s, const char *exported_dir,
                      struct in_addr vserver_addr, Error **errp);
+#endif
+#if defined(CONFIG_SMBD_COMMAND)
 static void slirp_smb_cleanup(SlirpState *s);
 #else
 static inline void slirp_smb_cleanup(SlirpState *s) { }
@@ -451,7 +453,7 @@ static int net_slirp_init(NetClientState *peer, const char *model,
     struct in6_addr ip6_prefix;
     struct in6_addr ip6_host;
     struct in6_addr ip6_dns;
-#if defined(CONFIG_SMBD_COMMAND)
+#if defined(CONFIG_SMBD_COMMAND) || defined(_WIN32)
     struct in_addr smbsrv = { .s_addr = 0 };
 #endif
     SlirpConfig cfg = { 0 };
@@ -562,7 +564,7 @@ static int net_slirp_init(NetClientState *peer, const char *model,
         return -1;
     }
 
-#if defined(CONFIG_SMBD_COMMAND)
+#if defined(CONFIG_SMBD_COMMAND) || defined(_WIN32)
     if (vsmbserver && !inet_aton(vsmbserver, &smbsrv)) {
         error_setg(errp, "Failed to parse SMB address");
         return -1;
@@ -692,7 +694,7 @@ static int net_slirp_init(NetClientState *peer, const char *model,
             }
         }
     }
-#if defined(CONFIG_SMBD_COMMAND)
+#if defined(CONFIG_SMBD_COMMAND) || defined(_WIN32)
     if (smb_export) {
         if (slirp_smb(s, smb_export, smbsrv, errp) < 0) {
             goto error;
@@ -1101,6 +1103,40 @@ static int slirp_smb(SlirpState* s, const char *exported_dir,
 }
 
 #endif /* defined(CONFIG_SMBD_COMMAND) */
+
+#if defined(_WIN32) && !defined(CONFIG_SMBD_COMMAND)
+/* fvm3dx: there is no Samba for Windows. fvm3dx-share.exe, beside QEMU, serves the folder: once for every connection of the guest, which it gets as its input and output. */
+static int slirp_smb(SlirpState *s, const char *exported_dir,
+                     struct in_addr vserver_addr, Error **errp)
+{
+    const int netbios_port = 139;
+    const int smb_port = 445;
+    g_autofree char *directory = g_win32_get_package_installation_directory_of_module(NULL);
+    g_autofree char *beside = g_build_filename(directory, "fvm3dx-share.exe", NULL);
+    g_autofree char *in_bin = g_build_filename(directory, "bin", "fvm3dx-share.exe", NULL);
+    const char *program = g_file_test(in_bin, G_FILE_TEST_EXISTS) ? in_bin : beside;
+
+    if (!g_file_test(program, G_FILE_TEST_EXISTS)) {
+        error_setg(errp, "The program for the shared folder is missing: '%s'", program);
+        return -1;
+    }
+    if (!g_file_test(exported_dir, G_FILE_TEST_IS_DIR)) {
+        error_setg(errp, "The shared folder is not there: '%s'", exported_dir);
+        return -1;
+    }
+
+    g_autofree char *quoted_program = g_shell_quote(program);
+    g_autofree char *quoted_directory = g_shell_quote(exported_dir);
+    g_autofree char *command_line = g_strdup_printf("%s %s", quoted_program, quoted_directory);
+
+    if (slirp_add_exec(s->slirp, command_line, &vserver_addr, netbios_port) < 0 ||
+        slirp_add_exec(s->slirp, command_line, &vserver_addr, smb_port) < 0) {
+        error_setg(errp, "Conflicting/invalid smbserver address");
+        return -1;
+    }
+    return 0;
+}
+#endif
 
 static int guestfwd_can_read(void *opaque)
 {
