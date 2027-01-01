@@ -1206,6 +1206,19 @@ static void sdl2_notice_mouse_release(struct sdl2_console *scon)
 #endif
 }
 
+#ifdef CONFIG_OPENGL
+static void sdl2_view_save_screenshot(struct sdl2_console *scon)
+{
+    Error *error = NULL;
+    g_autofree char *path = fvm3dx_view_new_screenshot_path(scon->view);
+    if (path == NULL) {
+        return;
+    }
+    sdl2_gl_save_picture(scon, path, &error);
+    fvm3dx_view_report_screenshot(scon->view, path, error);
+}
+#endif
+
 static void toggle_full_screen(struct sdl2_console *scon)
 {
     gui_fullscreen = !gui_fullscreen;
@@ -1340,6 +1353,16 @@ static void handle_keydown(SDL_Event *ev)
                 scon->gui_keysym = true;
             }
             break;
+#ifdef CONFIG_OPENGL
+        case SDL_SCANCODE_P:
+            /* fvm3dx: Ctrl+Alt+P saves a screenshot, in full screen too, where the menu is out of reach. */
+            if (scon->view != NULL) {
+                sdl2_view_save_screenshot(scon);
+                sdl2_redraw(scon);
+                scon->gui_keysym = true;
+            }
+            break;
+#endif
         case SDL_SCANCODE_G:
             scon->gui_keysym = true;
             if (!gui_grab) {
@@ -1789,17 +1812,6 @@ static void sdl2_view_update_status(struct sdl2_console *scon)
     fvm3dx_view_set_status(scon->view, &status);
     /* The app may have put an image in. */
     fvm3dx_view_load_recent_images(scon->view);
-}
-
-static void sdl2_view_save_screenshot(struct sdl2_console *scon)
-{
-    Error *error = NULL;
-    g_autofree char *path = fvm3dx_view_new_screenshot_path(scon->view);
-    if (path == NULL) {
-        return;
-    }
-    sdl2_gl_save_picture(scon, path, &error);
-    fvm3dx_view_report_screenshot(scon->view, path, error);
 }
 
 static void sdl2_view_run_window_command(struct sdl2_console *scon, Fvm3dxViewCommand command)
