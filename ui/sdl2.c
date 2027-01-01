@@ -1734,6 +1734,8 @@ static void sdl2_view_update_status(struct sdl2_console *scon)
         status.guest_height = surface_height(scon->surface);
     }
     fvm3dx_view_set_status(scon->view, &status);
+    /* The app may have put an image in. */
+    fvm3dx_view_load_recent_images(scon->view);
 }
 
 static void sdl2_view_save_screenshot(struct sdl2_console *scon)
