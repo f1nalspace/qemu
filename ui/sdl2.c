@@ -588,6 +588,27 @@ static void sdl2_view_read_window(struct sdl2_console *scon)
     fvm3dx_view_set_window_state(scon->view, is_maximized, has_focus);
 }
 
+/* On Windows the window has the icon of the program, which holds it in every size. */
+static void sdl2_view_set_icon(struct sdl2_console *scon)
+{
+#ifndef _WIN32
+    const int bits_per_pixel = 32;
+    const int bytes_per_pixel = 4;
+    int width = 0;
+    int height = 0;
+    unsigned char *pixels = fvm3dx_view_load_icon(&width, &height);
+    if (pixels == NULL) {
+        return;
+    }
+    SDL_Surface *icon = SDL_CreateRGBSurfaceWithFormatFrom(pixels, width, height, bits_per_pixel, width * bytes_per_pixel, SDL_PIXELFORMAT_RGBA32);
+    if (icon != NULL) {
+        SDL_SetWindowIcon(scon->real_window, icon);
+        SDL_FreeSurface(icon);
+    }
+    fvm3dx_view_free_icon(pixels);
+#endif
+}
+
 static void sdl2_view_attach_window(struct sdl2_console *scon)
 {
     /* Room for the caption buttons and the first menus. */
@@ -598,6 +619,7 @@ static void sdl2_view_attach_window(struct sdl2_console *scon)
     }
     SDL_SetWindowMinimumSize(scon->real_window, smallest_window_width, smallest_window_height);
     SDL_SetWindowHitTest(scon->real_window, sdl2_view_hit_test, scon);
+    sdl2_view_set_icon(scon);
     sdl2_view_read_window(scon);
 }
 
@@ -935,6 +957,13 @@ static void sdl_update_caption(struct sdl2_console *scon)
         snprintf(icon_title, sizeof(icon_title), "QEMU");
     }
 
+#ifdef CONFIG_OPENGL
+    if (scon->real_window && scon->view != NULL) {
+        g_autofree char *view_title = fvm3dx_view_window_title(scon->view);
+        SDL_SetWindowTitle(scon->real_window, view_title);
+        return;
+    }
+#endif
     if (scon->real_window) {
         SDL_SetWindowTitle(scon->real_window, win_title);
     }
@@ -2204,7 +2233,11 @@ static void sdl2_display_init(DisplayState *ds, DisplayOptions *o)
     }
 #endif
     g_free(dir);
-    if (icon) {
+    bool has_own_icon = false;
+#ifdef CONFIG_OPENGL
+    has_own_icon = sdl2_console[0].view != NULL;
+#endif
+    if (icon && !has_own_icon) {
         SDL_SetWindowIcon(sdl2_console[0].real_window, icon);
     }
 
