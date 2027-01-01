@@ -174,10 +174,12 @@ if sdl.found()
   sdl_ss.add(when: opengl, if_true: [fvm3dx_view, files(
     'sdl2-gl.c',
     'fvm3dx-view/fvm3dx-view.c',
+    'fvm3dx-view/fvm3dx-view-browser.c',
     'fvm3dx-view/fvm3dx-view-commands.c',
     'fvm3dx-view/fvm3dx-view-icons.c',
     'fvm3dx-view/fvm3dx-view-gl.c',
     'fvm3dx-view/fvm3dx-view-libraries.c',
+    'fvm3dx-view/fvm3dx-view-media.c',
     'fvm3dx-view/fvm3dx_ui_assets.c',
     'fvm3dx-view/fvm3dx_ui_caption.c',
     'fvm3dx-view/fvm3dx_ui_theme.c',

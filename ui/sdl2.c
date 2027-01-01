@@ -38,6 +38,7 @@
 #ifdef CONFIG_OPENGL
 #include "fvm3dx-view/fvm3dx-view.h"
 #include "fvm3dx-view/fvm3dx-view-commands.h"
+#include "fvm3dx-view/fvm3dx-view-media.h"
 #endif
 
 #ifdef CONFIG_X11
@@ -1495,7 +1496,13 @@ static void handle_mousewheel(SDL_Event *ev)
     SDL_MouseWheelEvent *wev = &ev->wheel;
     InputButton btn;
 
-    if (!scon || !qemu_console_is_graphic(scon->dcl.con) || pointer_in_bars) {
+    if (!scon || !qemu_console_is_graphic(scon->dcl.con)) {
+        return;
+    }
+    if (pointer_in_bars) {
+#ifdef CONFIG_OPENGL
+        fvm3dx_view_turn_wheel(scon->view, wev->y);
+#endif
         return;
     }
 
@@ -2164,6 +2171,7 @@ static void sdl2_display_init(DisplayState *ds, DisplayOptions *o)
             bool has_bars = i == first_console && qemu_console_is_graphic(con) && fvm3dx_view_enabled();
             if (has_bars) {
                 sdl2_console[i].view = fvm3dx_view_new(qemu_name);
+                fvm3dx_view_load_recent_images(sdl2_console[i].view);
                 if (gui_fullscreen) {
                     fvm3dx_view_set_full_screen(sdl2_console[i].view, gui_fullscreen);
                 }
