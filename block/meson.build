@@ -67,7 +67,7 @@ if get_option('cloop').allowed()
   block_ss.add(files('cloop.c'))
 endif
 # fvm3dx: CD images described by a sheet (CUE, MDS); the sources are copied in by host/core/qemu/build.sh.
-block_ss.add(files('cdimage/cdimage.c', 'cdimage/cue.c', 'cdimage/mds.c'))
+block_ss.add(files('cdimage/cdimage.c', 'cdimage/cue.c', 'cdimage/folder.c', 'cdimage/folder-disc.c', 'cdimage/mds.c'))
 if get_option('bochs').allowed()
   block_ss.add(files('bochs.c'))
 endif

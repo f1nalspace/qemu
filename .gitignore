@@ -26,4 +26,5 @@ GTAGS
 /hw/ide/atapi-cdimage.c
 /block/cdimage/
 /include/block/cdimage.h
+/include/block/cdimage-folder.h
 /ui/fvm3dx-view/
