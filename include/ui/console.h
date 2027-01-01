@@ -311,6 +311,9 @@ typedef struct QemuConsoleTakeoverOps {
     void (*draw_overlay)(void *opaque, int window_width, int window_height, int picture_x, int picture_y, int picture_width, int picture_height);
 } QemuConsoleTakeoverOps;
 
+/* fvm3dx: writes a picture a display read back from what it shows, such as a GL scanout, which QMP's screendump does not see. */
+bool qemu_console_save_png(const char *filename, DisplaySurface *picture, Error **errp);
+
 /* ops NULL gives the console back; the caller then asks for a full update, so the displays fetch the whole surface again. */
 void qemu_console_set_takeover(QemuConsole *con, const QemuConsoleTakeoverOps *ops, void *opaque);
 

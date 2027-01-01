@@ -384,6 +384,41 @@ void sdl2_gl_scanout_texture(DisplayChangeListener *dcl,
                          backing_id, false);
 }
 
+/* A scanout whose first row is the picture's last one is turned over. */
+static void sdl2_gl_turn_over(DisplaySurface *picture)
+{
+    int stride = surface_stride(picture);
+    int height = surface_height(picture);
+    uint8_t *rows = surface_data(picture);
+    g_autofree uint8_t *kept_row = g_malloc(stride);
+    for (int upper = 0; upper < height / 2; upper++) {
+        int lower = height - 1 - upper;
+        uint8_t *upper_row = rows + (size_t)upper * stride;
+        uint8_t *lower_row = rows + (size_t)lower * stride;
+        memcpy(kept_row, upper_row, stride);
+        memcpy(upper_row, lower_row, stride);
+        memcpy(lower_row, kept_row, stride);
+    }
+}
+
+bool sdl2_gl_save_picture(struct sdl2_console *scon, const char *filename, Error **errp)
+{
+    bool shows_scanout = scon->scanout_mode && scon->guest_fb.framebuffer != 0;
+    if (!shows_scanout) {
+        bool surface_saved = qemu_console_save_png(filename, scon->surface, errp);
+        return surface_saved;
+    }
+    sdl2_gl_acquire(scon);
+    DisplaySurface *picture = qemu_create_displaysurface(scon->guest_fb.width, scon->guest_fb.height);
+    egl_fb_read(picture, &scon->guest_fb);
+    if (scon->y0_top) {
+        sdl2_gl_turn_over(picture);
+    }
+    bool saved = qemu_console_save_png(filename, picture, errp);
+    qemu_free_displaysurface(picture);
+    return saved;
+}
+
 void sdl2_gl_scanout_flush(DisplayChangeListener *dcl,
                            uint32_t x, uint32_t y, uint32_t w, uint32_t h)
 {

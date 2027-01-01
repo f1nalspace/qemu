@@ -75,6 +75,8 @@ void sdl2_picture_rectangle(struct sdl2_console *scon, int window_width, int win
 void sdl2_view_draw(struct sdl2_console *scon, int window_width, int window_height);
 /* fvm3dx: whether the bars changed since the window was drawn. */
 bool sdl2_view_needs_draw(struct sdl2_console *scon);
+/* fvm3dx: writes the console's picture as the guest made it, without bars and overlay, as PNG. */
+bool sdl2_gl_save_picture(struct sdl2_console *scon, const char *filename, Error **errp);
 void sdl2_poll_events(struct sdl2_console *scon);
 void sdl2_clipboard_init(void);
 void sdl2_clipboard_update(void);

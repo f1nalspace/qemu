@@ -289,6 +289,21 @@ static bool png_save(int fd, pixman_image_t *image, Error **errp)
 
 #endif /* CONFIG_PNG */
 
+/* fvm3dx: a picture of a display, not of the console's surface, as PNG (see include/ui/console.h). */
+bool qemu_console_save_png(const char *filename, DisplaySurface *picture, Error **errp)
+{
+    const mode_t file_mode = 0666;
+    int fd = qemu_create(filename, O_WRONLY | O_TRUNC | O_BINARY, file_mode, errp);
+    if (fd == -1) {
+        return false;
+    }
+    bool saved = png_save(fd, picture->image, errp);
+    if (!saved) {
+        qemu_unlink(filename);
+    }
+    return saved;
+}
+
 static bool ppm_save(int fd, pixman_image_t *image, Error **errp)
 {
     int width = pixman_image_get_width(image);

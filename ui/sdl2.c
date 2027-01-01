@@ -37,6 +37,7 @@
 #include "qemu-main.h"
 #ifdef CONFIG_OPENGL
 #include "fvm3dx-view/fvm3dx-view.h"
+#include "fvm3dx-view/fvm3dx-view-commands.h"
 #endif
 
 #ifdef CONFIG_X11
@@ -73,15 +74,16 @@ static int absolute_enabled;
 #define SDL_HINT_MOUSE_EMULATE_WARP_WITH_RELATIVE "SDL_MOUSE_EMULATE_WARP_WITH_RELATIVE"
 #endif
 
+/* -1 until it is asked for; the menu of fvm3dx View switches it. */
+static int relative_mouse_mode = -1;
+
 static int relative_mouse_mode_wanted(void)
 {
-    static int wanted = -1;
-
-    if (wanted < 0) {
+    if (relative_mouse_mode < 0) {
         const char *value = getenv("FVM3DX_RELATIVE_MOUSE");
-        wanted = (value && *value == '0') ? 0 : 1;
+        relative_mouse_mode = (value && *value == '0') ? 0 : 1;
     }
-    return wanted;
+    return relative_mouse_mode;
 }
 
 static bool relative_mouse_mode_applies(struct sdl2_console *scon)
@@ -228,7 +230,7 @@ static Sdl2Bars sdl2_shown_bars(struct sdl2_console *scon)
 void sdl2_view_draw(struct sdl2_console *scon, int window_width, int window_height)
 {
 #ifdef CONFIG_OPENGL
-    if (scon->view != NULL && !gui_fullscreen) {
+    if (scon->view != NULL) {
         fvm3dx_view_draw(scon->view, window_width, window_height);
     }
 #endif
@@ -238,7 +240,7 @@ bool sdl2_view_needs_draw(struct sdl2_console *scon)
 {
     bool needs_draw = false;
 #ifdef CONFIG_OPENGL
-    needs_draw = scon->view != NULL && !gui_fullscreen && fvm3dx_view_needs_draw(scon->view);
+    needs_draw = scon->view != NULL && fvm3dx_view_needs_draw(scon->view);
 #endif
     return needs_draw;
 }
@@ -969,9 +971,20 @@ static void sdl_release_guest_input(struct sdl2_console *scon)
     }
 }
 
+#ifdef CONFIG_OPENGL
+/* A menu or question that opened takes the keyboard too: the guest lets go of the keys it holds. */
+static void sdl2_bars_hold_input(struct sdl2_console *scon)
+{
+    if (fvm3dx_view_holds_input(scon->view)) {
+        sdl_release_guest_input(scon);
+    }
+}
+#endif
+
 /*
  * fvm3dx: gives the bars what the mouse does over them; true where the guest hears nothing of it.
  * The guest keeps the mouse while it holds a button or has it grabbed as a relative one, and a press that began in a bar stays there until the release.
+ * An open menu or question of the bars has the mouse everywhere.
  */
 static bool sdl2_bars_take_mouse(struct sdl2_console *scon, int window_x, int window_y, bool left_changed, bool left_is_down)
 {
@@ -981,7 +994,8 @@ static bool sdl2_bars_take_mouse(struct sdl2_console *scon, int window_x, int wi
     }
     bool pointer_is_absolute = qemu_input_is_absolute(scon->dcl.con) || absolute_enabled;
     bool guest_holds_mouse = mouse_button_state != 0 || (gui_grab && !pointer_is_absolute);
-    bool in_bars = !guest_holds_mouse && (bars_hold_button || sdl2_point_in_bars(scon, window_y));
+    bool bars_hold_input = bars_hold_button || fvm3dx_view_holds_input(scon->view);
+    bool in_bars = !guest_holds_mouse && (bars_hold_input || sdl2_point_in_bars(scon, window_y));
     if (left_changed) {
         bars_hold_button = in_bars && left_is_down;
     }
@@ -997,10 +1011,11 @@ static bool sdl2_bars_take_mouse(struct sdl2_console *scon, int window_x, int wi
         fvm3dx_view_pointer_left(scon->view);
         return false;
     }
-    int window_width = 0;
-    int window_height = 0;
-    SDL_GetWindowSize(scon->real_window, &window_width, &window_height);
-    fvm3dx_view_pointer(scon->view, window_height, window_x, window_y, bars_hold_button);
+    fvm3dx_view_pointer(scon->view, window_x, window_y);
+    if (left_changed) {
+        fvm3dx_view_left_button(scon->view, left_is_down);
+        sdl2_bars_hold_input(scon);
+    }
     return true;
 #else
     return false;
@@ -1038,6 +1053,13 @@ static void sdl_send_mouse_event(struct sdl2_console *scon, int dx, int dy,
 static void toggle_full_screen(struct sdl2_console *scon)
 {
     gui_fullscreen = !gui_fullscreen;
+#ifdef CONFIG_OPENGL
+    pointer_in_bars = false;
+    bars_hold_button = false;
+    if (scon->view != NULL) {
+        fvm3dx_view_set_full_screen(scon->view, gui_fullscreen);
+    }
+#endif
     if (gui_fullscreen) {
         SDL_SetWindowFullscreen(scon->real_window,
                                 SDL_WINDOW_FULLSCREEN_DESKTOP);
@@ -1069,6 +1091,24 @@ static int get_mod_state(void)
     }
 }
 
+#ifdef CONFIG_OPENGL
+/* An open menu or question has the keyboard; Escape and Enter answer it, every other key does nothing. */
+static void sdl2_bars_take_key(struct sdl2_console *scon, SDL_Scancode scancode)
+{
+    switch (scancode) {
+    case SDL_SCANCODE_ESCAPE:
+        fvm3dx_view_press_key(scon->view, FVM3DX_VIEW_KEY_ESCAPE);
+        break;
+    case SDL_SCANCODE_RETURN:
+    case SDL_SCANCODE_KP_ENTER:
+        fvm3dx_view_press_key(scon->view, FVM3DX_VIEW_KEY_RETURN);
+        break;
+    default:
+        break;
+    }
+}
+#endif
+
 static void handle_keydown(SDL_Event *ev)
 {
     int win;
@@ -1082,6 +1122,11 @@ static void handle_keydown(SDL_Event *ev)
     scon->gui_keysym = false;
 
 #ifdef CONFIG_OPENGL
+    if (scon->view != NULL && fvm3dx_view_holds_input(scon->view)) {
+        sdl2_bars_take_key(scon, ev->key.keysym.scancode);
+        scon->gui_keysym = true;
+        return;
+    }
     const SDL_Keymod any_modifier = KMOD_CTRL | KMOD_ALT | KMOD_SHIFT | KMOD_GUI;
     bool plain_key = (SDL_GetModState() & any_modifier) == 0;
     if (scon->view != NULL && !gui_fullscreen && plain_key && ev->key.keysym.scancode == SDL_SCANCODE_F11) {
@@ -1437,6 +1482,11 @@ static void handle_windowevent(SDL_Event *ev)
         break;
     case SDL_WINDOWEVENT_FOCUS_LOST:
         sdl_release_guest_input(scon);
+#ifdef CONFIG_OPENGL
+        if (scon->view != NULL) {
+            fvm3dx_view_close_menus(scon->view);
+        }
+#endif
         grab_resync(scon);
         if (gui_grab && !gui_fullscreen) {
             grab_before_focus_loss = 1;
@@ -1483,6 +1533,81 @@ static void handle_windowevent(SDL_Event *ev)
         break;
     }
 }
+
+#ifdef CONFIG_OPENGL
+/* What the bars say about the machine; asked for a few times a second, and at once after a command. */
+static void sdl2_view_update_status(struct sdl2_console *scon)
+{
+    Fvm3dxViewStatus status = { 0 };
+    fvm3dx_view_read_status(scon->dcl.con, &status);
+    status.mouse_is_caught = gui_grab;
+    status.mouse_is_raw = relative_mouse_mode_wanted();
+    if (scon->surface != NULL) {
+        status.guest_width = surface_width(scon->surface);
+        status.guest_height = surface_height(scon->surface);
+    }
+    fvm3dx_view_set_status(scon->view, &status);
+}
+
+static void sdl2_view_save_screenshot(struct sdl2_console *scon)
+{
+    Error *error = NULL;
+    g_autofree char *path = fvm3dx_view_new_screenshot_path(scon->view);
+    if (path == NULL) {
+        return;
+    }
+    sdl2_gl_save_picture(scon, path, &error);
+    fvm3dx_view_report_screenshot(scon->view, path, error);
+}
+
+static void sdl2_view_run_window_command(struct sdl2_console *scon, Fvm3dxViewCommand command)
+{
+    switch (command) {
+    case FVM3DX_VIEW_COMMAND_MOUSE_RAW:
+        relative_mouse_mode = !relative_mouse_mode_wanted();
+        grab_reassert(scon);
+        break;
+    case FVM3DX_VIEW_COMMAND_SCREENSHOT:
+        sdl2_view_save_screenshot(scon);
+        break;
+    case FVM3DX_VIEW_COMMAND_FULL_SCREEN:
+        toggle_full_screen(scon);
+        break;
+    case FVM3DX_VIEW_COMMAND_GUEST_SIZE:
+        sdl2_window_resize(scon);
+        break;
+    case FVM3DX_VIEW_COMMAND_TOGGLE_BARS:
+        sdl2_toggle_bars(scon);
+        sdl2_redraw(scon);
+        break;
+    default:
+        break;
+    }
+}
+
+/* Runs what the user chose in the bars, and keeps what they say up to date. */
+static void sdl2_view_work(struct sdl2_console *scon)
+{
+    const Uint32 status_milliseconds = 250;
+    static Uint32 next_status_ticks;
+    if (scon->view == NULL || scon->real_window == NULL) {
+        return;
+    }
+    Uint32 now = SDL_GetTicks();
+    Fvm3dxViewCommand command = fvm3dx_view_take_command(scon->view);
+    if (command != FVM3DX_VIEW_COMMAND_NONE) {
+        bool has_run = fvm3dx_view_run_command(scon->view, scon->dcl.con, command);
+        if (!has_run) {
+            sdl2_view_run_window_command(scon, command);
+        }
+        next_status_ticks = now;
+    }
+    if (SDL_TICKS_PASSED(now, next_status_ticks)) {
+        sdl2_view_update_status(scon);
+        next_status_ticks = now + status_milliseconds;
+    }
+}
+#endif
 
 void sdl2_poll_events(struct sdl2_console *scon)
 {
@@ -1540,6 +1665,10 @@ void sdl2_poll_events(struct sdl2_console *scon)
             break;
         }
     }
+
+#ifdef CONFIG_OPENGL
+    sdl2_view_work(scon);
+#endif
 
     if (idle) {
         if (scon->idle_counter < SDL2_MAX_IDLE_COUNT) {
@@ -1806,6 +1935,9 @@ static void sdl2_display_init(DisplayState *ds, DisplayOptions *o)
             bool has_bars = i == first_console && qemu_console_is_graphic(con) && fvm3dx_view_enabled();
             if (has_bars) {
                 sdl2_console[i].view = fvm3dx_view_new();
+                if (gui_fullscreen) {
+                    fvm3dx_view_set_full_screen(sdl2_console[i].view, gui_fullscreen);
+                }
             }
         }
 #endif
