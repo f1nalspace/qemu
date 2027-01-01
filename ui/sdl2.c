@@ -1985,6 +1985,7 @@ static void sdl_cleanup(void)
         qkbd_state_free(sdl2_console[i].kbd);
         sdl2_window_destroy(&sdl2_console[i]);
 #ifdef CONFIG_OPENGL
+        fvm3dx_view_cancel_insertion();
         g_clear_pointer(&sdl2_console[i].view, fvm3dx_view_free);
 #endif
     }
