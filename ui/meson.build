@@ -179,6 +179,7 @@ if sdl.found()
     'fvm3dx-view/fvm3dx-view-gl.c',
     'fvm3dx-view/fvm3dx-view-libraries.c',
     'fvm3dx-view/fvm3dx_ui_assets.c',
+    'fvm3dx-view/fvm3dx_ui_caption.c',
     'fvm3dx-view/fvm3dx_ui_theme.c',
   )])
   sdl_ss.add(when: x11, if_true: files('x_keymap.c'))

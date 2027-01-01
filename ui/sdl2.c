@@ -197,22 +197,26 @@ static struct sdl2_console *get_scon_from_window(uint32_t window_id)
 }
 
 /*
- * fvm3dx: the bars of fvm3dx View (ui/fvm3dx-view/). They take rows at the window's top and bottom, the picture gets the rest; full screen has none.
- * F11 hides and shows them and does not reach the guest then. Over a bar the pointer is the host's, unless the guest holds a button.
+ * fvm3dx: the bars of fvm3dx View (ui/fvm3dx-view/). They take rows at the window's top and bottom and a thin frame at its sides, the picture gets the rest;
+ * full screen has none. A window with them has no decoration of the window manager, their title bar stands in for it.
+ * F11 hides and shows all but the title bar and does not reach the guest then. Over a bar the pointer is the host's, unless the guest holds a button.
  */
 typedef struct Sdl2Bars {
     int top;
     int bottom;
+    int sides;
 } Sdl2Bars;
 
-/* The bars the window has when it is not in full screen. */
+/* The bars the window has when it is neither maximized nor in full screen. */
 static Sdl2Bars sdl2_windowed_bars(struct sdl2_console *scon)
 {
     Sdl2Bars bars = { 0 };
 #ifdef CONFIG_OPENGL
     if (scon->view != NULL) {
-        bars.top = fvm3dx_view_top_height(scon->view);
-        bars.bottom = fvm3dx_view_bottom_height(scon->view);
+        Fvm3dxViewBars view_bars = fvm3dx_view_windowed_bars(scon->view);
+        bars.top = view_bars.top;
+        bars.bottom = view_bars.bottom;
+        bars.sides = view_bars.sides;
     }
 #endif
     return bars;
@@ -221,9 +225,14 @@ static Sdl2Bars sdl2_windowed_bars(struct sdl2_console *scon)
 static Sdl2Bars sdl2_shown_bars(struct sdl2_console *scon)
 {
     Sdl2Bars bars = { 0 };
-    if (!gui_fullscreen) {
-        bars = sdl2_windowed_bars(scon);
+#ifdef CONFIG_OPENGL
+    if (scon->view != NULL) {
+        Fvm3dxViewBars view_bars = fvm3dx_view_shown_bars(scon->view);
+        bars.top = view_bars.top;
+        bars.bottom = view_bars.bottom;
+        bars.sides = view_bars.sides;
     }
+#endif
     return bars;
 }
 
@@ -249,14 +258,15 @@ bool sdl2_view_needs_draw(struct sdl2_console *scon)
 static bool pointer_in_bars;
 static bool bars_hold_button;
 
-static bool sdl2_point_in_bars(struct sdl2_console *scon, int window_y)
+static bool sdl2_point_in_bars(struct sdl2_console *scon, int window_x, int window_y)
 {
     int window_width = 0;
     int window_height = 0;
     Sdl2Bars bars = sdl2_shown_bars(scon);
     SDL_GetWindowSize(scon->real_window, &window_width, &window_height);
-    bool in_bars = window_y < bars.top || window_y >= window_height - bars.bottom;
-    return in_bars;
+    bool in_rows = window_y < bars.top || window_y >= window_height - bars.bottom;
+    bool in_columns = window_x < bars.sides || window_x >= window_width - bars.sides;
+    return in_rows || in_columns;
 }
 
 /*
@@ -420,28 +430,32 @@ static bool sdl2_window_space(SDL_Window *window, Sdl2WindowSpace *space)
 }
 
 /* The size of the picture where it and the bars fit into the limit, else the largest size of the picture's shape that does; the bars come on top of it. */
-static void sdl2_window_size_within(const Sdl2WindowSpace *space, int picture_width, int picture_height, int bars_height, int *window_width, int *window_height)
+static void sdl2_window_size_within(const Sdl2WindowSpace *space, int picture_width, int picture_height, const Sdl2Bars *bars, int *window_width, int *window_height)
 {
     const int smallest_side = 1;
+    const int side_count = 2;
+    int bars_width = bars->sides * side_count;
+    int bars_height = bars->top + bars->bottom;
+    int largest_picture_width = MAX(space->largest_width - bars_width, smallest_side);
     int largest_picture_height = MAX(space->largest_height - bars_height, smallest_side);
-    *window_width = picture_width;
+    *window_width = picture_width + bars_width;
     *window_height = picture_height + bars_height;
     bool sized = picture_width > 0 && picture_height > 0;
-    bool fits = picture_width <= space->largest_width && picture_height <= largest_picture_height;
+    bool fits = picture_width <= largest_picture_width && picture_height <= largest_picture_height;
     if (!sized || fits) {
         return;
     }
     /* One factor for both sides, the smaller of the two the limit allows; the fractions are compared crosswise. */
-    int64_t width_allows = (int64_t)space->largest_width * picture_height;
+    int64_t width_allows = (int64_t)largest_picture_width * picture_height;
     int64_t height_allows = (int64_t)largest_picture_height * picture_width;
     if (width_allows <= height_allows) {
-        *window_width = space->largest_width;
-        *window_height = (int64_t)picture_height * space->largest_width / picture_width;
+        *window_width = largest_picture_width;
+        *window_height = (int64_t)picture_height * largest_picture_width / picture_width;
     } else {
         *window_width = (int64_t)picture_width * largest_picture_height / picture_height;
         *window_height = largest_picture_height;
     }
-    *window_width = MAX(*window_width, smallest_side);
+    *window_width = MAX(*window_width, smallest_side) + bars_width;
     *window_height = MAX(*window_height, smallest_side) + bars_height;
 }
 
@@ -475,16 +489,16 @@ static void sdl2_window_fit_display(struct sdl2_console *scon, int picture_width
 {
     SDL_Window *window = scon->real_window;
     Sdl2Bars bars = sdl2_windowed_bars(scon);
-    int bars_height = bars.top + bars.bottom;
+    const int side_count = 2;
     Sdl2WindowSpace space;
     bool space_known = sdl2_window_space(window, &space);
     if (!space_known) {
-        SDL_SetWindowSize(window, picture_width, picture_height + bars_height);
+        SDL_SetWindowSize(window, picture_width + bars.sides * side_count, picture_height + bars.top + bars.bottom);
         return;
     }
     int window_width = 0;
     int window_height = 0;
-    sdl2_window_size_within(&space, picture_width, picture_height, bars_height, &window_width, &window_height);
+    sdl2_window_size_within(&space, picture_width, picture_height, &bars, &window_width, &window_height);
     SDL_SetWindowSize(window, window_width, window_height);
 
     /* SDL and the window manager place a full screen or maximized window themselves; the size above is the one it comes back to. */
@@ -524,6 +538,79 @@ static void sdl2_window_place_after_full_screen(struct sdl2_console *scon)
     sdl2_window_place(window, &space, window_width, window_height);
 }
 
+#ifdef CONFIG_OPENGL
+static Fvm3dxViewZone sdl2_view_zone_at(struct sdl2_console *scon, int window_x, int window_y)
+{
+    int window_width = 0;
+    int window_height = 0;
+    SDL_GetWindowSize(scon->real_window, &window_width, &window_height);
+    Fvm3dxViewZone zone = fvm3dx_view_zone_at(scon->view, window_x, window_y, window_width, window_height);
+    return zone;
+}
+
+static bool sdl2_guest_holds_mouse(struct sdl2_console *scon);
+
+/* fvm3dx: SDL asks what a place of the window is; the window manager then moves or resizes the window, as with its own decoration. */
+static SDL_HitTestResult sdl2_view_hit_test(SDL_Window *window, const SDL_Point *point, void *data)
+{
+    static const SDL_HitTestResult results[] = {
+        [FVM3DX_VIEW_ZONE_CONTENT] = SDL_HITTEST_NORMAL,
+        [FVM3DX_VIEW_ZONE_MOVE] = SDL_HITTEST_DRAGGABLE,
+        [FVM3DX_VIEW_ZONE_TOP_LEFT] = SDL_HITTEST_RESIZE_TOPLEFT,
+        [FVM3DX_VIEW_ZONE_TOP] = SDL_HITTEST_RESIZE_TOP,
+        [FVM3DX_VIEW_ZONE_TOP_RIGHT] = SDL_HITTEST_RESIZE_TOPRIGHT,
+        [FVM3DX_VIEW_ZONE_RIGHT] = SDL_HITTEST_RESIZE_RIGHT,
+        [FVM3DX_VIEW_ZONE_BOTTOM_RIGHT] = SDL_HITTEST_RESIZE_BOTTOMRIGHT,
+        [FVM3DX_VIEW_ZONE_BOTTOM] = SDL_HITTEST_RESIZE_BOTTOM,
+        [FVM3DX_VIEW_ZONE_BOTTOM_LEFT] = SDL_HITTEST_RESIZE_BOTTOMLEFT,
+        [FVM3DX_VIEW_ZONE_LEFT] = SDL_HITTEST_RESIZE_LEFT,
+    };
+    struct sdl2_console *scon = data;
+    bool guest_holds_mouse = sdl2_guest_holds_mouse(scon);
+    if (scon->view == NULL || gui_fullscreen || guest_holds_mouse) {
+        return SDL_HITTEST_NORMAL;
+    }
+    Fvm3dxViewZone zone = sdl2_view_zone_at(scon, point->x, point->y);
+    return results[zone];
+}
+
+/* Tells the bars how the window stands. */
+static void sdl2_view_read_window(struct sdl2_console *scon)
+{
+    if (scon->view == NULL || scon->real_window == NULL) {
+        return;
+    }
+    Uint32 window_flags = SDL_GetWindowFlags(scon->real_window);
+    bool is_maximized = (window_flags & SDL_WINDOW_MAXIMIZED) != 0;
+    bool has_focus = (window_flags & SDL_WINDOW_INPUT_FOCUS) != 0;
+    fvm3dx_view_set_window_state(scon->view, is_maximized, has_focus);
+}
+
+static void sdl2_view_attach_window(struct sdl2_console *scon)
+{
+    /* Room for the caption buttons and the first menus. */
+    const int smallest_window_width = 320;
+    const int smallest_window_height = 240;
+    if (scon->view == NULL) {
+        return;
+    }
+    SDL_SetWindowMinimumSize(scon->real_window, smallest_window_width, smallest_window_height);
+    SDL_SetWindowHitTest(scon->real_window, sdl2_view_hit_test, scon);
+    sdl2_view_read_window(scon);
+}
+
+static void sdl2_toggle_maximized(struct sdl2_console *scon)
+{
+    Uint32 window_flags = SDL_GetWindowFlags(scon->real_window);
+    bool is_maximized = (window_flags & SDL_WINDOW_MAXIMIZED) != 0;
+    if (is_maximized) {
+        SDL_RestoreWindow(scon->real_window);
+    } else {
+        SDL_MaximizeWindow(scon->real_window);
+    }
+}
+#endif
+
 void sdl2_window_create(struct sdl2_console *scon)
 {
     int flags = 0;
@@ -545,6 +632,10 @@ void sdl2_window_create(struct sdl2_console *scon)
     if (scon->opengl) {
         flags |= SDL_WINDOW_OPENGL;
     }
+    /* fvm3dx: the bars bring a title bar and a frame of their own. One that starts in full screen can be resized once it leaves it. */
+    if (scon->view != NULL) {
+        flags |= SDL_WINDOW_BORDERLESS | SDL_WINDOW_RESIZABLE;
+    }
 #endif
 
     /*
@@ -554,9 +645,9 @@ void sdl2_window_create(struct sdl2_console *scon)
     int picture_width = surface_width(scon->surface);
     int picture_height = surface_height(scon->surface);
     Sdl2Bars bars = sdl2_windowed_bars(scon);
-    int bars_height = bars.top + bars.bottom;
-    int window_width = picture_width;
-    int window_height = picture_height + bars_height;
+    const int side_count = 2;
+    int window_width = picture_width + bars.sides * side_count;
+    int window_height = picture_height + bars.top + bars.bottom;
     int chosen_display = sdl2_window_chosen_display();
     bool display_chosen = chosen_display != SDL2_WINDOW_DISPLAY_UNCHOSEN;
     const int first_display = 0;
@@ -565,7 +656,7 @@ void sdl2_window_create(struct sdl2_console *scon)
     Sdl2WindowSpace expected_space;
     bool expected_space_known = sdl2_display_window_space(expected_display, &frame_unknown, &expected_space);
     if (expected_space_known) {
-        sdl2_window_size_within(&expected_space, picture_width, picture_height, bars_height, &window_width, &window_height);
+        sdl2_window_size_within(&expected_space, picture_width, picture_height, &bars, &window_width, &window_height);
     }
     int window_position = SDL_WINDOWPOS_UNDEFINED;
     bool centered = sdl2_window_centered();
@@ -575,6 +666,9 @@ void sdl2_window_create(struct sdl2_console *scon)
         window_position = SDL_WINDOWPOS_UNDEFINED_DISPLAY(chosen_display);
     }
     scon->real_window = SDL_CreateWindow("", window_position, window_position, window_width, window_height, flags);
+#ifdef CONFIG_OPENGL
+    sdl2_view_attach_window(scon);
+#endif
     sdl2_window_fit_display(scon, picture_width, picture_height);
     if (scon->opengl) {
         const char *driver = "opengl";
@@ -759,13 +853,16 @@ static void sdl2_picture_rectangle_within(struct sdl2_console *scon, int window_
 #endif
 }
 
-/* The same in the rows the bars leave. */
+/* The same in the room the bars leave. */
 void sdl2_picture_rectangle(struct sdl2_console *scon, int window_width, int window_height, SDL_Rect *rectangle)
 {
     const int smallest_side = 1;
+    const int side_count = 2;
     Sdl2Bars bars = sdl2_shown_bars(scon);
+    int width_between = MAX(window_width - bars.sides * side_count, smallest_side);
     int height_between = MAX(window_height - bars.top - bars.bottom, smallest_side);
-    sdl2_picture_rectangle_within(scon, window_width, height_between, rectangle);
+    sdl2_picture_rectangle_within(scon, width_between, height_between, rectangle);
+    rectangle->x += bars.sides;
     rectangle->y += bars.top;
 }
 
@@ -923,7 +1020,7 @@ static void absolute_mouse_grab(struct sdl2_console *scon)
     int scr_w, scr_h;
     SDL_GetMouseState(&mouse_x, &mouse_y);
     SDL_GetWindowSize(scon->real_window, &scr_w, &scr_h);
-    if (sdl2_point_in_bars(scon, mouse_y)) {
+    if (sdl2_point_in_bars(scon, mouse_x, mouse_y)) {
         return;
     }
     if (mouse_x > 0 && mouse_x < scr_w - 1 &&
@@ -981,6 +1078,13 @@ static void sdl2_bars_hold_input(struct sdl2_console *scon)
 }
 #endif
 
+static bool sdl2_guest_holds_mouse(struct sdl2_console *scon)
+{
+    bool pointer_is_absolute = qemu_input_is_absolute(scon->dcl.con) || absolute_enabled;
+    bool holds_mouse = mouse_button_state != 0 || (gui_grab && !pointer_is_absolute);
+    return holds_mouse;
+}
+
 /*
  * fvm3dx: gives the bars what the mouse does over them; true where the guest hears nothing of it.
  * The guest keeps the mouse while it holds a button or has it grabbed as a relative one, and a press that began in a bar stays there until the release.
@@ -993,9 +1097,9 @@ static bool sdl2_bars_take_mouse(struct sdl2_console *scon, int window_x, int wi
         return false;
     }
     bool pointer_is_absolute = qemu_input_is_absolute(scon->dcl.con) || absolute_enabled;
-    bool guest_holds_mouse = mouse_button_state != 0 || (gui_grab && !pointer_is_absolute);
+    bool guest_holds_mouse = sdl2_guest_holds_mouse(scon);
     bool bars_hold_input = bars_hold_button || fvm3dx_view_holds_input(scon->view);
-    bool in_bars = !guest_holds_mouse && (bars_hold_input || sdl2_point_in_bars(scon, window_y));
+    bool in_bars = !guest_holds_mouse && (bars_hold_input || sdl2_point_in_bars(scon, window_x, window_y));
     if (left_changed) {
         bars_hold_button = in_bars && left_is_down;
     }
@@ -1428,23 +1532,98 @@ static void sdl_text_input_for_console(struct sdl2_console *scon)
     }
 }
 
+static void sdl2_window_close(struct sdl2_console *scon)
+{
+    bool allow_close = !scon->opts->has_window_close || scon->opts->window_close;
+    if (allow_close) {
+        window_close_request();
+    }
+}
+
+#ifdef CONFIG_OPENGL
+#ifndef WIN32
+/* fvm3dx: when and where the title bar was pressed last, for a double click. SDL keeps a press that moves the window to itself and only says that there was one. */
+static Uint32 title_press_ticks;
+static SDL_Point title_press_point;
+static bool title_was_pressed;
+/* A double click was made; carried out after the release, since KWin no longer takes input when a window is maximized while it is being moved. */
+static bool maximize_after_release;
+
+/* A press on the title bar now, with the pointer there, is the second one of a double click. */
+static bool sdl2_title_press_is_second(const SDL_Point *pointer)
+{
+    const Uint32 double_click_milliseconds = 500;
+    const int double_click_radius = 4;
+    if (!title_was_pressed) {
+        return false;
+    }
+    Uint32 now = SDL_GetTicks();
+    Uint32 milliseconds_since = now - title_press_ticks;
+    int moved_x = abs(pointer->x - title_press_point.x);
+    int moved_y = abs(pointer->y - title_press_point.y);
+    bool is_quick = milliseconds_since <= double_click_milliseconds;
+    bool is_near = moved_x <= double_click_radius && moved_y <= double_click_radius;
+    return is_quick && is_near;
+}
+#endif
+
+/* SDL tells no motion and no press of the mouse where the window manager moves or resizes the window; the bars and the grab need to know of it. */
+static void sdl2_view_handle_hit_test(struct sdl2_console *scon)
+{
+    if (scon->view == NULL) {
+        return;
+    }
+    SDL_Point pointer;
+    int window_x = 0;
+    int window_y = 0;
+    SDL_GetGlobalMouseState(&pointer.x, &pointer.y);
+    SDL_GetWindowPosition(scon->real_window, &window_x, &window_y);
+    int inside_x = pointer.x - window_x;
+    int inside_y = pointer.y - window_y;
+    const bool button_unchanged = false;
+    sdl2_bars_take_mouse(scon, inside_x, inside_y, button_unchanged, bars_hold_button);
+#ifndef WIN32
+    /* Under X11 the event means a press. Windows sends it for every motion, and maximizes on a double click by itself. */
+    Fvm3dxViewZone zone = sdl2_view_zone_at(scon, inside_x, inside_y);
+    bool on_title_bar = zone == FVM3DX_VIEW_ZONE_MOVE;
+    /* One press can send the event twice (sdl2-compat). */
+    const Uint32 same_press_milliseconds = 20;
+    Uint32 now = SDL_GetTicks();
+    Uint32 milliseconds_since = now - title_press_ticks;
+    bool is_same_press = title_press_ticks != 0 && milliseconds_since < same_press_milliseconds;
+    if (is_same_press) {
+        return;
+    }
+    bool is_double_click = on_title_bar && sdl2_title_press_is_second(&pointer);
+    title_was_pressed = on_title_bar && !is_double_click;
+    title_press_ticks = now;
+    title_press_point = pointer;
+    maximize_after_release = is_double_click;
+#endif
+}
+#endif
+
 static void handle_windowevent(SDL_Event *ev)
 {
     struct sdl2_console *scon = get_scon_from_window(ev->window.windowID);
-    bool allow_close = true;
 
     if (!scon) {
         return;
     }
+#ifdef CONFIG_OPENGL
+    sdl2_view_read_window(scon);
+#endif
 
     switch (ev->window.event) {
     case SDL_WINDOWEVENT_RESIZED:
         {
             const int smallest_side = 1;
             Sdl2Bars bars = sdl2_shown_bars(scon);
+            const int side_count = 2;
+            int width_between = ev->window.data1 - bars.sides * side_count;
             int height_between = ev->window.data2 - bars.top - bars.bottom;
             QemuUIInfo info = {
-                .width = ev->window.data1,
+                .width = MAX(width_between, smallest_side),
                 .height = MAX(height_between, smallest_side),
             };
             qemu_console_set_ui_info(scon->dcl.con, &info, true);
@@ -1501,12 +1680,7 @@ static void handle_windowevent(SDL_Event *ev)
         break;
     case SDL_WINDOWEVENT_CLOSE:
         if (qemu_console_is_graphic(scon->dcl.con)) {
-            if (scon->opts->has_window_close && !scon->opts->window_close) {
-                allow_close = false;
-            }
-            if (allow_close) {
-                window_close_request();
-            }
+            sdl2_window_close(scon);
         } else {
             SDL_HideWindow(scon->real_window);
             scon->hidden = true;
@@ -1531,6 +1705,11 @@ static void handle_windowevent(SDL_Event *ev)
     case SDL_WINDOWEVENT_HIDDEN:
         scon->hidden = true;
         break;
+#ifdef CONFIG_OPENGL
+    case SDL_WINDOWEVENT_HIT_TEST:
+        sdl2_view_handle_hit_test(scon);
+        break;
+#endif
     }
 }
 
@@ -1580,10 +1759,49 @@ static void sdl2_view_run_window_command(struct sdl2_console *scon, Fvm3dxViewCo
         sdl2_toggle_bars(scon);
         sdl2_redraw(scon);
         break;
+    case FVM3DX_VIEW_COMMAND_MINIMIZE:
+        fvm3dx_view_pointer_left(scon->view);
+        SDL_MinimizeWindow(scon->real_window);
+        break;
+    case FVM3DX_VIEW_COMMAND_MAXIMIZE:
+        sdl2_toggle_maximized(scon);
+        break;
+    case FVM3DX_VIEW_COMMAND_CLOSE:
+        sdl2_window_close(scon);
+        break;
     default:
         break;
     }
 }
+
+/* Without bars the window gets the window manager's decoration. */
+static void sdl2_view_replace_failed(struct sdl2_console *scon)
+{
+    bool has_failed = fvm3dx_view_has_failed(scon->view);
+    Uint32 window_flags = SDL_GetWindowFlags(scon->real_window);
+    bool is_borderless = (window_flags & SDL_WINDOW_BORDERLESS) != 0;
+    if (!has_failed || !is_borderless) {
+        return;
+    }
+    SDL_SetWindowBordered(scon->real_window, SDL_TRUE);
+    sdl2_window_resize(scon);
+}
+
+#ifndef WIN32
+static void sdl2_view_finish_double_click(struct sdl2_console *scon)
+{
+    if (!maximize_after_release) {
+        return;
+    }
+    Uint32 held_buttons = SDL_GetGlobalMouseState(NULL, NULL);
+    bool left_is_held = (held_buttons & SDL_BUTTON_LMASK) != 0;
+    if (left_is_held) {
+        return;
+    }
+    maximize_after_release = false;
+    sdl2_toggle_maximized(scon);
+}
+#endif
 
 /* Runs what the user chose in the bars, and keeps what they say up to date. */
 static void sdl2_view_work(struct sdl2_console *scon)
@@ -1593,6 +1811,10 @@ static void sdl2_view_work(struct sdl2_console *scon)
     if (scon->view == NULL || scon->real_window == NULL) {
         return;
     }
+    sdl2_view_replace_failed(scon);
+#ifndef WIN32
+    sdl2_view_finish_double_click(scon);
+#endif
     Uint32 now = SDL_GetTicks();
     Fvm3dxViewCommand command = fvm3dx_view_take_command(scon->view);
     if (command != FVM3DX_VIEW_COMMAND_NONE) {
@@ -1884,6 +2106,13 @@ static void sdl2_display_init(DisplayState *ds, DisplayOptions *o)
     SDL_SetHint(SDL_HINT_WINDOWS_NO_CLOSE_ON_ALT_F4, "1");
     SDL_SetHint(SDL_HINT_MOUSE_EMULATE_WARP_WITH_RELATIVE, "0");
     sdl2_set_hint_x11_force_egl();
+#if defined(CONFIG_OPENGL) && defined(WIN32)
+    /* fvm3dx: a window without decoration keeps the styles by which Windows resizes, maximizes and snaps it. */
+    bool has_own_decoration = fvm3dx_view_enabled();
+    if (has_own_decoration) {
+        SDL_SetHint("SDL_BORDERLESS_RESIZABLE_STYLE", "1");
+    }
+#endif
     SDL_EnableScreenSaver();
     memset(&info, 0, sizeof(info));
     SDL_VERSION(&info.version);
@@ -1934,7 +2163,7 @@ static void sdl2_display_init(DisplayState *ds, DisplayOptions *o)
             const int first_console = 0;
             bool has_bars = i == first_console && qemu_console_is_graphic(con) && fvm3dx_view_enabled();
             if (has_bars) {
-                sdl2_console[i].view = fvm3dx_view_new();
+                sdl2_console[i].view = fvm3dx_view_new(qemu_name);
                 if (gui_fullscreen) {
                     fvm3dx_view_set_full_screen(sdl2_console[i].view, gui_fullscreen);
                 }
