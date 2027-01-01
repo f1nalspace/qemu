@@ -201,6 +201,7 @@ static struct sdl2_console *get_scon_from_window(uint32_t window_id)
  * fvm3dx: the bars of fvm3dx View (ui/fvm3dx-view/). They take rows at the window's top and bottom and a thin frame at its sides, the picture gets the rest;
  * full screen has none. A window with them has no decoration of the window manager, their title bar stands in for it.
  * F11 hides and shows all but the title bar and does not reach the guest then. Over a bar the pointer is the host's, unless the guest holds a button.
+ * They are drawn with OpenGL: a display without it has the window manager's decoration and no bars.
  */
 typedef struct Sdl2Bars {
     int top;
@@ -2116,10 +2117,7 @@ static void sdl2_display_init(DisplayState *ds, DisplayOptions *o)
     sdl2_set_hint_x11_force_egl();
 #if defined(CONFIG_OPENGL) && defined(WIN32)
     /* fvm3dx: a window without decoration keeps the styles by which Windows resizes, maximizes and snaps it. */
-    bool has_own_decoration = fvm3dx_view_enabled();
-    if (has_own_decoration) {
-        SDL_SetHint("SDL_BORDERLESS_RESIZABLE_STYLE", "1");
-    }
+    SDL_SetHint("SDL_BORDERLESS_RESIZABLE_STYLE", "1");
 #endif
     SDL_EnableScreenSaver();
     memset(&info, 0, sizeof(info));
@@ -2169,7 +2167,7 @@ static void sdl2_display_init(DisplayState *ds, DisplayOptions *o)
             qemu_console_set_display_gl_ctx(con, &sdl2_console[i].dgc);
             sdl2_gl_console_init(&sdl2_console[i]);
             const int first_console = 0;
-            bool has_bars = i == first_console && qemu_console_is_graphic(con) && fvm3dx_view_enabled();
+            bool has_bars = i == first_console && qemu_console_is_graphic(con);
             if (has_bars) {
                 sdl2_console[i].view = fvm3dx_view_new(qemu_name);
                 fvm3dx_view_load_recent_images(sdl2_console[i].view);
