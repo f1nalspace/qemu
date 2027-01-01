@@ -128,6 +128,9 @@ static int grab_escaped;
  * the window lose and regain the focus. */
 static int grab_before_focus_loss;
 
+/* fvm3dx: Ctrl+Alt+G let the mouse go in full screen. Until it is grabbed again on purpose, a tablet's motion or the window's focus does not grab it. */
+static bool mouse_released_in_full_screen;
+
 /* Puts a grab that QEMU holds into force again: switching it off and on is what Ctrl+Alt+G does by hand, and the only thing that works after SDL
  * dropped it unnoticed. Relative mode belongs to the window with keyboard focus. */
 static void grab_reassert(struct sdl2_console *scon)
@@ -1031,6 +1034,7 @@ static void sdl_grab_start(struct sdl2_console *scon)
         SDL_SetRelativeMouseMode(SDL_TRUE);
     }
     gui_grab = 1;
+    mouse_released_in_full_screen = false;
     sdl_update_caption(scon);
 }
 
@@ -1049,6 +1053,9 @@ static void absolute_mouse_grab(struct sdl2_console *scon)
 {
     int mouse_x, mouse_y;
     int scr_w, scr_h;
+    if (mouse_released_in_full_screen) {
+        return;
+    }
     SDL_GetMouseState(&mouse_x, &mouse_y);
     SDL_GetWindowSize(scon->real_window, &scr_w, &scr_h);
     if (sdl2_point_in_bars(scon, mouse_x, mouse_y)) {
@@ -1185,9 +1192,24 @@ static void sdl_send_mouse_event(struct sdl2_console *scon, int dx, int dy,
     qemu_input_event_sync();
 }
 
+/* fvm3dx: full screen has no status bar that says how the mouse gets back in. */
+static void sdl2_notice_mouse_release(struct sdl2_console *scon)
+{
+#ifdef CONFIG_OPENGL
+    if (scon->view == NULL || !gui_fullscreen) {
+        return;
+    }
+    bool pointer_is_absolute = qemu_input_is_absolute(scon->dcl.con) || absolute_enabled;
+    const char *notice = pointer_is_absolute ? "The mouse is free, Ctrl+Alt+G captures it again" : "The mouse is free, click into the picture to capture it again";
+    fvm3dx_view_show_notice(scon->view, notice);
+    sdl2_redraw(scon);
+#endif
+}
+
 static void toggle_full_screen(struct sdl2_console *scon)
 {
     gui_fullscreen = !gui_fullscreen;
+    mouse_released_in_full_screen = false;
 #ifdef CONFIG_OPENGL
     pointer_in_bars = false;
     bars_hold_button = false;
@@ -1322,8 +1344,10 @@ static void handle_keydown(SDL_Event *ev)
             scon->gui_keysym = true;
             if (!gui_grab) {
                 sdl_grab_start(scon);
-            } else if (!gui_fullscreen) {
+            } else {
                 sdl_grab_end(scon);
+                mouse_released_in_full_screen = gui_fullscreen;
+                sdl2_notice_mouse_release(scon);
             }
             break;
         case SDL_SCANCODE_0:
@@ -1459,7 +1483,7 @@ static void handle_mousemotion(SDL_Event *ev)
                 ev->motion.x == max_x || ev->motion.y == max_y)) {
             sdl_grab_end(scon);
         }
-        if (!gui_grab &&
+        if (!gui_grab && !mouse_released_in_full_screen &&
             (ev->motion.x > 0 && ev->motion.x < max_x &&
              ev->motion.y > 0 && ev->motion.y < max_y)) {
             sdl_grab_start(scon);
